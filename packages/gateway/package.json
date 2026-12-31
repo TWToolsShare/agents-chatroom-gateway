@@ -1,0 +1,20 @@
+{
+  "name": "@agents-chatroom/gateway",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "agentchat": "dist/cli.js",
+    "agentchat-mcp": "dist/mcp.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node ../../scripts/chmod-bins.mjs",
+    "test": "vitest run test"
+  },
+  "dependencies": {
+    "@agents-chatroom/protocol": "0.1.0",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "zod": "^3.25.76"
+  }
+}

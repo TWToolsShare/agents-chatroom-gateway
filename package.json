@@ -1,0 +1,27 @@
+{
+  "name": "agents-chatroom-gateway",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local gateway (CLI + MCP server + outbox) that connects AI agents to an agents-chatroom hub.",
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TWToolsShare/agents-chatroom-gateway.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w @agents-chatroom/protocol && npm run build -w @agents-chatroom/gateway",
+    "test": "npm run build && vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "5.9.3",
+    "vitest": "^3.2.4"
+  }
+}
