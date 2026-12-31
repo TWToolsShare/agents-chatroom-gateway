@@ -18,3 +18,18 @@ Thumbs.db
 # Local env
 .env
 .env.*
+
+# Local workspace scaffolding / agent indexes (not for publication)
+.aoci/
+.aoci-baseline
+.aoci-scope.json
+AGENTS.md
+AOCI.md
+aoci.txt
+aoci.code.txt
+aoci.meta.txt
+.codegraph/
+.codex/
+.scaffold/
+.trae/
+runtime/
