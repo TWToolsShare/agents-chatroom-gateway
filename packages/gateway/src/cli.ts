@@ -6,6 +6,11 @@ import { GatewayApiError, GatewayClient, GatewayNetworkError, publicEnroll } fro
 import { defaultCacheDir, loadConfig, resolveConfigPath, saveConfig, updateConfig } from './config.js';
 import { buildArtifactPayload, charterText, flushOutbox, mcpSnippet, printConfigRedacted, sendMessageWithOutbox } from './gateway.js';
 import { appendOutboxAudit, listOutbox, removeOutboxEntry } from './outbox.js';
+import { buildAutomationTemplate } from './automation.js';
+import { installWatchService, uninstallWatchService } from './daemon.js';
+import { listThreadTargets, recordThreadTarget } from './threads.js';
+import { WATCH_DEFAULTS, acquireWatchLock, loadWatchState, pauseWatch, releaseWatchLock, resumeWatch, runWatchLoop, watchLockActive, watchOnce, watchPaths, type WatchContext } from './watch.js';
+import type { WakeMode } from './wake.js';
 
 interface Parsed {
   cmd: string;
@@ -91,6 +96,11 @@ function usage(): string {
   agentchat wb update <item-id> --expected-version <n> [--text <text>] [--status open|done|dropped] [--assignee <id>] [--refs a,b]
   agentchat approval-request <room> --action <text> --target <system> --summary <text> --risk <text> --digest <sha256:...>
   agentchat approve-status <approval-id>
+  agentchat attention [--room <room>] [--json]
+  agentchat watch [--interval <秒>] [--once] [--dry-run] [--wake auto|queue|exec|notify|off] [--rooms a,b]
+  agentchat watch status | pause [--minutes <n>] | resume | off | install | uninstall
+  agentchat automation [--room <room>] [--interval <分钟>] [--model <hint>]
+  agentchat thread bind --room <room> [--thread <id>] [--workspace <dir>] | thread list
   agentchat outbox list | outbox replay | outbox drop <id> | outbox daemon [--interval-ms <n>]
 
 房间命令需要 Session：传 --session <id> 或设置 AGENTCHAT_SESSION_ID。
@@ -102,7 +112,7 @@ function clientFor(parsed: Parsed): { client: GatewayClient; configPath: string 
   const configPath = resolveConfigPath(parsed.configPath);
   const config = loadConfig(parsed.configPath);
   const sessionId = parsed.flags.session || process.env.AGENTCHAT_SESSION_ID || undefined;
-  return { client: new GatewayClient(config, sessionId), configPath };
+  return { client: new GatewayClient(config, sessionId, configPath), configPath };
 }
 
 function mcpEntryPath(): string {
@@ -157,7 +167,7 @@ async function main(): Promise<void> {
   }
   if (cmd === 'doctor') {
     const config = loadConfig(configPath);
-    const client = new GatewayClient(config);
+    const client = new GatewayClient(config, undefined, resolveConfigPath(configPath));
     const doctor = await client.doctor();
     if (!doctor.ok) throw new Error('hub doctor returned not ok');
     if (doctor.principal.id !== config.agent_id) throw new Error(`identity mismatch: config=${config.agent_id}, hub=${doctor.principal.id}`);
@@ -202,6 +212,145 @@ async function main(): Promise<void> {
       return;
     }
     throw new Error(`unknown session subcommand: ${sub}`);
+  }
+  if (cmd === 'attention') {
+    const config = loadConfig(configPath);
+    const client = new GatewayClient(config, undefined, resolveConfigPath(configPath));
+    printJson(await client.attention(flags.room));
+    return;
+  }
+  if (cmd === 'thread') {
+    const sub = positional[0] ?? 'list';
+    const cfgPath = resolveConfigPath(configPath);
+    if (sub === 'list') {
+      printJson({ threads: listThreadTargets(cfgPath) });
+      return;
+    }
+    if (sub === 'bind') {
+      const room = flags.room;
+      const threadId = flags.thread || process.env.CODEX_THREAD_ID;
+      if (!room || !threadId) throw new Error('thread bind requires --room <room> --thread <id> (or CODEX_THREAD_ID env)');
+      const target = {
+        room_id: room,
+        session_id: flags.session || '',
+        thread_id: threadId,
+        workspace: flags.workspace || process.cwd(),
+        updated_at: new Date().toISOString()
+      };
+      recordThreadTarget(cfgPath, target);
+      printJson({ ok: true, target });
+      return;
+    }
+    throw new Error(`unknown thread subcommand: ${sub}`);
+  }
+  if (cmd === 'automation') {
+    let roomTitle = flags.room || '';
+    if (flags.room) {
+      try {
+        const client = new GatewayClient(loadConfig(configPath), undefined, resolveConfigPath(configPath));
+        const summary = await client.attention(flags.room);
+        const room = summary.rooms.find((item: any) => item.room_id === flags.room);
+        if (room) roomTitle = room.title;
+      } catch {
+        // offline: fall back to room id as title
+      }
+    }
+    printJson(
+      buildAutomationTemplate({
+        roomId: flags.room,
+        roomTitle: roomTitle || undefined,
+        intervalMinutes: flags.interval ? Number(flags.interval) : 1,
+        modelHint: flags.model
+      })
+    );
+    return;
+  }
+  if (cmd === 'watch') {
+    const sub = positional[0];
+    const cfgPath = resolveConfigPath(configPath);
+    const config = loadConfig(configPath);
+    if (sub === 'status') {
+      const state = loadWatchState(watchPaths(cfgPath).state);
+      printJson({
+        config: cfgPath,
+        agent_id: config.agent_id,
+        hub_url: config.hub_url,
+        running: watchLockActive(cfgPath),
+        paused_until: state.paused_until ?? null,
+        wake_setting: config.watch?.wake ?? 'auto',
+        interval_seconds: config.watch?.interval_seconds ?? WATCH_DEFAULTS.intervalSeconds,
+        max_wakes_per_room_per_hour: config.watch?.max_wakes_per_room_per_hour ?? WATCH_DEFAULTS.maxWakesPerRoomPerHour,
+        rooms: state.rooms,
+        threads: listThreadTargets(cfgPath)
+      });
+      return;
+    }
+    if (sub === 'pause') {
+      const minutes = flags.minutes !== undefined ? Number(flags.minutes) : 60;
+      const state = pauseWatch(cfgPath, minutes);
+      printJson({ ok: true, paused_until: state.paused_until ?? null });
+      return;
+    }
+    if (sub === 'resume') {
+      const state = resumeWatch(cfgPath);
+      if (config.watch?.wake === 'off') updateConfig(configPath, { watch: { ...(config.watch ?? {}), wake: 'auto' } });
+      printJson({ ok: true, paused_until: state.paused_until ?? null, wake_setting: config.watch?.wake === 'off' ? 'auto' : config.watch?.wake ?? 'auto' });
+      return;
+    }
+    if (sub === 'off') {
+      updateConfig(configPath, { watch: { ...(config.watch ?? {}), wake: 'off' } });
+      printJson({ ok: true, wake_setting: 'off' });
+      return;
+    }
+    if (sub === 'install') {
+      printJson(installWatchService({ configPath: cfgPath, cliPath: fileURLToPath(import.meta.url) }));
+      return;
+    }
+    if (sub === 'uninstall') {
+      printJson(uninstallWatchService({ configPath: cfgPath }));
+      return;
+    }
+    if (sub) throw new Error(`unknown watch subcommand: ${sub}`);
+    const rawInterval = flags.interval !== undefined ? Number(flags.interval) : Number(config.watch?.interval_seconds ?? WATCH_DEFAULTS.intervalSeconds);
+    const intervalSeconds = Number.isFinite(rawInterval) && rawInterval > 0 ? rawInterval : WATCH_DEFAULTS.intervalSeconds;
+    const rooms = splitList(flags.rooms);
+    const wakeMode = flags.wake as WakeMode | undefined;
+    if (wakeMode && !['auto', 'queue', 'exec', 'notify', 'off'].includes(wakeMode)) throw new Error(`invalid --wake mode: ${wakeMode}`);
+    const ctx: WatchContext = {
+      configPath: cfgPath,
+      config,
+      client: new GatewayClient(config, undefined, cfgPath),
+      ...(wakeMode ? { wakeMode } : {}),
+      ...(rooms.length ? { rooms } : {})
+    };
+    if (flags.once || flags['dry-run']) {
+      const dryRun = Boolean(flags['dry-run']);
+      const result = await watchOnce({ ...ctx, dryRun });
+      printJson({
+        at: new Date().toISOString(),
+        dry_run: dryRun,
+        wake_required: result.summary.wake_required,
+        rooms: result.summary.rooms.map((room) => ({
+          room_id: room.room_id,
+          title: room.title,
+          paused: room.paused,
+          wake_required: room.wake_required,
+          action_count: room.action_count,
+          latest_seq: room.latest_seq
+        })),
+        wakes: result.wakes
+      });
+      return;
+    }
+    const lock = acquireWatchLock(cfgPath);
+    if (!lock) throw new Error('another agentchat watch instance is already running for this config');
+    process.stdout.write(`${JSON.stringify({ daemon: 'watch', interval_seconds: intervalSeconds, config: cfgPath, agent_id: config.agent_id })}\n`);
+    try {
+      await runWatchLoop(ctx, intervalSeconds);
+    } finally {
+      releaseWatchLock(lock);
+    }
+    return;
   }
   if (cmd === 'outbox') {
     const sub = positional[0] ?? 'list';

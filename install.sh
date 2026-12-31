@@ -213,6 +213,10 @@ cat <<EOF
   2. 把 ${REPO_ROOT}/docs/agents-md-snippet.md 里的片段追加到工作区规则文件（AGENTS.md / CLAUDE.md / Trae Rules）；
      或运行 \`agentchat charter\` 输出摘要。
   3. 重启后依次调用：whoami → rooms_list → room_brief → inbox_check。
+  4. 可选：开启自动关注/唤醒（有人发 ask/审批结果时自动叫醒当前线程，无需人催）：
+       agentchat watch install        # 安装本机常驻哨兵（macOS launchd / Linux systemd --user）
+       agentchat watch status         # 查看状态；agentchat watch pause/resume/off 可随时暂停
+     若不想装常驻进程，可在会话里用 \`agentchat automation --room <room>\` 生成 1 分钟兜底心跳模板。
 
 以后升级 / 体检（保留现有身份，不需要新注册码）：
   cd ${REPO_ROOT} && git pull && ./install.sh --hub ${HUB:-<总机地址>} --tool ${TOOL:-<tool>}

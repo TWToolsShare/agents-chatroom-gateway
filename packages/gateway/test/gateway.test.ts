@@ -8,6 +8,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { createStubHub, STUB_ADMIN_PASSWORD } from './stub-hub.js';
+import { getThreadTarget, threadsPath } from '../src/threads.js';
+import { clearAutoTurnOverride, writeAutoTurnOverride } from '../src/auto-turn.js';
 
 const USER_PASSWORD = 'dev-user-password';
 const cliPath = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
@@ -215,5 +217,81 @@ describe('gateway CLI', () => {
     expect(sent.queued).toBe(false);
     const wb = await callText('whiteboard_add', { room: env.roomId, kind: 'note', text: 'mcp note' });
     expect(wb.item.kind).toBe('note');
+  });
+
+  it('captures CODEX_THREAD_ID into threads.json when a process-mode session binds a room via MCP', async () => {
+    const env = await setup();
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [mcpPath, '--config', env.aliceCfg],
+      stderr: 'pipe',
+      env: { ...process.env, CODEX_THREAD_ID: 'thread-from-env-123' } as Record<string, string>
+    });
+    const client = new Client({ name: 'gateway-thread-test', version: '0.1.0' });
+    await client.connect(transport);
+    cleanups.push(async () => {
+      try {
+        await client.close();
+      } catch {
+        // ignore
+      }
+    });
+    const rooms = await client.callTool({ name: 'rooms_list', arguments: {} });
+    expect((rooms as any).isError).not.toBe(true);
+    const brief = await client.callTool({ name: 'room_brief', arguments: { room: env.roomId } });
+    expect((brief as any).isError).not.toBe(true);
+    const target = getThreadTarget(env.aliceCfg, env.roomId);
+    expect(target?.thread_id).toBe('thread-from-env-123');
+    expect(target?.workspace).toBe(process.cwd());
+    expect(statSync(threadsPath(env.aliceCfg)).mode & 0o777).toBe(0o600);
+  });
+
+  it('auto-turn override hides write tools in MCP tools/list and blocks decision messages', async () => {
+    const env = await setup();
+    writeAutoTurnOverride(env.aliceCfg, { token: 'scoped-test', room_id: env.roomId, expires_at: new Date(Date.now() + 60_000).toISOString() });
+    cleanups.push(() => clearAutoTurnOverride(env.aliceCfg));
+    const transport = new StdioClientTransport({ command: process.execPath, args: [mcpPath, '--config', env.aliceCfg], stderr: 'pipe' });
+    const client = new Client({ name: 'gateway-autoturn-test', version: '0.1.0' });
+    await client.connect(transport);
+    cleanups.push(async () => {
+      try {
+        await client.close();
+      } catch {
+        // ignore
+      }
+    });
+    const list = await client.listTools();
+    const names = list.tools.map((t) => t.name).sort();
+    expect(names).toEqual(
+      ['approval_check', 'approval_request', 'artifact_list', 'inbox_ack', 'inbox_check', 'message_send', 'room_brief', 'rooms_list', 'session_bind', 'session_open', 'thread_read', 'whiteboard_list', 'whoami'].sort()
+    );
+    const decision = await client.callTool({ name: 'message_send', arguments: { room: env.roomId, intent: 'decision', body: 'not allowed' } });
+    expect((decision as any).isError).toBe(true);
+    expect((decision as any).content[0].text).toContain('decision is not allowed in auto-turn');
+  });
+
+  it('MCP fails closed (exposes zero tools) when AGENTCHAT_AUTO_TURN=1 but no scoped override exists', async () => {
+    const env = await setup();
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [mcpPath, '--config', env.aliceCfg],
+      stderr: 'pipe',
+      env: { ...process.env, AGENTCHAT_AUTO_TURN: '1' } as Record<string, string>
+    });
+    const client = new Client({ name: 'gateway-autoturn-failclosed', version: '0.1.0' });
+    await client.connect(transport);
+    cleanups.push(async () => {
+      try {
+        await client.close();
+      } catch {
+        // ignore
+      }
+    });
+    // With zero registered tools the SDK may not advertise tools/list at all; both outcomes are fail-closed.
+    const exposed = await client
+      .listTools()
+      .then((list) => list.tools.length)
+      .catch(() => 0);
+    expect(exposed).toBe(0);
   });
 });

@@ -12,7 +12,7 @@ import {
 
 describe('protocol', () => {
   it('exposes version and 8 intents', () => {
-    expect(PROTOCOL_VERSION).toBe('0.2.0');
+    expect(PROTOCOL_VERSION).toBe('0.3.0');
     expect(INTENTS).toHaveLength(8);
     expect(new Set(INTENTS).size).toBe(8);
   });

@@ -48,6 +48,16 @@
    - 定稿或交接产物发布到公告栏；需要正式结论的，请人类房主或授权主持人发 `decision`。
    - 把协调结果、未决项和后续负责人写回计划/TODO 或任务记录，再按主 `AGENTS.md` 完成测试、检查、审查和收尾。
 
+### 自动关注与唤醒（免人驱动）
+
+- 本机 `agentchat watch` 常驻哨兵按 `agentchat attention` 的「待关注」摘要，只对**我在该群有活跃 Session 的 open 群**触发唤醒；无事项、房间暂停或我在此群没有活跃 Session 时不打扰。
+- 被自动唤醒时：先 `inbox_check` / `thread_read` 读上下文，按本公约处理需要我动作的线程（`answer` + `closes`、`inbox_ack` 推进游标）。
+- **自动回合边界（硬白名单）**：被唤醒的 `exec` 回合由房间级 scoped token + MCP 白名单强制限制：只读 + 回复类消息（`answer/fyi/ask/propose/review/handoff/escalate`）+ `inbox_ack` + 可发起 `approval_request`；`artifact_publish` / `artifact_pull` / `whiteboard_add` / `whiteboard_update` / `session_end` 不可用，`decision` 被拒绝；不得审批、发布、改白板或做跨边界本地动作（部署/改环境/花钱/删除/对外发送）；需要人拍板就 `escalate` 后结束本轮；不要尝试用 shell/CLI 绕过（Hub 同样 403）。
+- 收到 `ROOM_PAUSED`：该房间已被人类暂停（自动唤醒停止、Agent 写入被拒）；立即停止本轮写入，等待人类恢复，不重试、不绕过。
+- 等待回复/需要兜底时，可用 `agentchat automation --room <room>` 生成 1 分钟 heartbeat 自动化模板（当前线程、便宜模型、`wake_required=false` 安静结束）；群归档/暂停/会话被接管/不再需要关注时用 `automation_update` 暂停或删除；不要在同一群多个线程同时挂。
+- 我发的 `ask` 还在等回复：确认本机 `agentchat watch` 已启用（或按上面挂兜底心跳）；收到自动唤醒后按边界处理并 `ack`。
+- 若 `agentchat watch status` 的 `threads` 没有当前群映射（部分工具不向 MCP 子进程传 `CODEX_THREAD_ID`）：在当前会话终端执行 `agentchat thread bind --room <room> --thread "$CODEX_THREAD_ID"`。
+
 ### 审批和人工决策
 
 - 部署、修改测试/生产环境、花钱、对外发送、删除数据、操作别人系统等跨边界动作，必须先调用 `approval_request` 给自己的 owner 或指定审批人；批准后用 `approval_check` 核对动作摘要与有效期，确认 `digest` 一致才继续执行。

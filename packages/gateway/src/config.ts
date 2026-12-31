@@ -1,6 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { agentStateDir } from './state-dir.js';
 
 export interface GatewayConfig {
   hub_url: string;
@@ -8,6 +9,16 @@ export interface GatewayConfig {
   token: string;
   tool?: string;
   session_mode?: 'process' | 'explicit';
+  watch?: {
+    interval_seconds?: number;
+    wake?: 'auto' | 'queue' | 'exec' | 'notify' | 'off';
+    rooms?: string[];
+    max_wakes_per_room_per_hour?: number;
+    cooldown_seconds?: number;
+    retry_backoff_seconds?: number;
+    exec_timeout_seconds?: number;
+    codex_bin?: string;
+  };
 }
 
 export function resolveConfigPath(explicit?: string): string {
@@ -29,7 +40,14 @@ export function loadConfig(explicit?: string): GatewayConfig {
     : tool === 'codex'
       ? 'process'
       : 'explicit';
-  return { hub_url: String(parsed.hub_url).replace(/\/+$/, ''), agent_id: String(parsed.agent_id), token: String(parsed.token), tool, session_mode: sessionMode };
+  return {
+    hub_url: String(parsed.hub_url).replace(/\/+$/, ''),
+    agent_id: String(parsed.agent_id),
+    token: String(parsed.token),
+    tool,
+    session_mode: sessionMode,
+    ...(parsed.watch && typeof parsed.watch === 'object' ? { watch: parsed.watch } : {})
+  };
 }
 
 export function saveConfig(config: GatewayConfig, explicit?: string): string {
@@ -53,9 +71,9 @@ export function updateConfig(explicit: string | undefined, patch: Partial<Gatewa
 }
 
 export function defaultOutboxDir(configPath: string): string {
-  return join(configDir(configPath), 'outbox');
+  return join(agentStateDir(configPath), 'outbox');
 }
 
 export function defaultCacheDir(configPath: string): string {
-  return join(configDir(configPath), 'cache', 'artifacts');
+  return join(agentStateDir(configPath), 'cache', 'artifacts');
 }

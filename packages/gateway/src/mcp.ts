@@ -6,6 +6,8 @@ import { ARTIFACT_KINDS, INTENTS, PROTOCOL_VERSION, WHITEBOARD_KINDS, WHITEBOARD
 import { GatewayApiError, GatewayClient } from './client.js';
 import { defaultCacheDir, loadConfig, resolveConfigPath, type GatewayConfig } from './config.js';
 import { buildArtifactPayload, flushOutbox, sendMessageWithOutbox, startOutboxAutoFlush } from './gateway.js';
+import { recordThreadTarget } from './threads.js';
+import { isAutoTurnToolAllowed, readAutoTurnOverride } from './auto-turn.js';
 
 function parseConfigFlag(argv: string[]): string | undefined {
   let configPath: string | undefined;
@@ -20,10 +22,29 @@ function parseConfigFlag(argv: string[]): string | undefined {
 const explicitConfig = parseConfigFlag(process.argv.slice(2));
 const configPath = resolveConfigPath(explicitConfig);
 const config: GatewayConfig = loadConfig(explicitConfig);
-const client = new GatewayClient(config);
+const autoTurnEnv = process.env.AGENTCHAT_AUTO_TURN === '1';
+const autoTurnOverride = readAutoTurnOverride(configPath);
+const autoTurnAtStart = autoTurnEnv || Boolean(autoTurnOverride);
+const client = new GatewayClient(config, undefined, configPath);
 let processSessionId: string | null = null;
 let processSessionRoomId: string | null = null;
 let processSessionPromise: Promise<string> | null = null;
+
+function captureThreadTarget(roomId: string | null | undefined, sessionId: string): void {
+  const threadId = process.env.CODEX_THREAD_ID;
+  if (!threadId || !roomId) return;
+  try {
+    recordThreadTarget(configPath, {
+      room_id: roomId,
+      session_id: sessionId,
+      thread_id: threadId,
+      workspace: process.cwd(),
+      updated_at: new Date().toISOString()
+    });
+  } catch {
+    // local mapping is best effort
+  }
+}
 
 async function ensureProcessSession(room?: string, allowUnbound = true): Promise<string> {
   if (!processSessionId) {
@@ -37,6 +58,7 @@ async function ensureProcessSession(room?: string, allowUnbound = true): Promise
         processSessionId = id;
         processSessionRoomId = opened.session.room_id ? String(opened.session.room_id) : null;
         client.setSessionId(id);
+        if (opened.session.room_id) captureThreadTarget(String(opened.session.room_id), id);
         return id;
       })().finally(() => {
         processSessionPromise = null;
@@ -48,6 +70,7 @@ async function ensureProcessSession(room?: string, allowUnbound = true): Promise
     if (processSessionRoomId === null) {
       await client.bindSession(processSessionId!, room);
       processSessionRoomId = room;
+      captureThreadTarget(room, processSessionId!);
     } else if (processSessionRoomId !== room) {
       throw new GatewayApiError(409, 'SESSION_ALREADY_BOUND', 'this session is already bound to another room; start a new session for this topic', {
         room_id: processSessionRoomId
@@ -88,6 +111,22 @@ async function guard<T>(fn: () => Promise<T>) {
 }
 
 const server = new McpServer({ name: 'agents-chatroom-gateway', version: PROTOCOL_VERSION });
+if (autoTurnAtStart) {
+  // Auto-woken turns are hard-restricted: only whitelisted tools exist in tools/list, with the
+  // scoped token captured at startup (never falls back to the full agent token).
+  const rawRegisterTool = (server.registerTool as any).bind(server);
+  (server as any).registerTool = (name: string, definition: any, handler: any) => {
+    // Fail closed: auto-turn env without a valid scoped override exposes no tools at all.
+    if (autoTurnEnv && !autoTurnOverride) return undefined;
+    if (!isAutoTurnToolAllowed(name)) return undefined;
+    return rawRegisterTool(name as any, definition as any, async (args: any, extra: any) => {
+      if (name === 'message_send' && args && args.intent === 'decision') {
+        return textResult({ error: { code: 'FORBIDDEN', message: 'decision is not allowed in auto-turn' } }, true);
+      }
+      return handler(args, extra);
+    });
+  };
+}
 
 server.registerTool(
   'whoami',
@@ -111,6 +150,7 @@ server.registerTool(
         processSessionRoomId = opened.session.room_id ? String(opened.session.room_id) : null;
         client.setSessionId(id);
       }
+      captureThreadTarget(opened.session.room_id ? String(opened.session.room_id) : null, String(opened.session.id));
       return opened;
     })
 );
@@ -126,6 +166,7 @@ server.registerTool(
     guard(async () => {
       const bound = await client.bindSession(session_id, room);
       if (processSessionId === session_id) processSessionRoomId = room;
+      captureThreadTarget(room, session_id);
       return bound;
     })
 );

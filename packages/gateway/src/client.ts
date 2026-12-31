@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { GatewayConfig } from './config.js';
+import { readAutoTurnOverride } from './auto-turn.js';
 
 export class GatewayApiError extends Error {
   readonly status: number;
@@ -34,9 +35,16 @@ function safeFilename(name: string): string {
 
 export class GatewayClient {
   private sessionId?: string;
+  private autoTurnToken?: string;
+  private requireAutoTurnScope = false;
 
-  constructor(public readonly config: GatewayConfig, sessionId?: string) {
+  constructor(public readonly config: GatewayConfig, sessionId?: string, configPath?: string) {
     this.sessionId = sessionId;
+    if (configPath) {
+      const override = readAutoTurnOverride(configPath);
+      if (override) this.autoTurnToken = override.token;
+      if (process.env.AGENTCHAT_AUTO_TURN === '1') this.requireAutoTurnScope = true;
+    }
   }
 
   setSessionId(sessionId?: string): void {
@@ -49,12 +57,16 @@ export class GatewayClient {
 
   async request<T = any>(method: string, path: string, body?: unknown, sessionId?: string | null): Promise<T> {
     const activeSession = sessionId ?? this.sessionId;
+    const token = this.autoTurnToken ?? (this.requireAutoTurnScope ? undefined : this.config.token);
+    if (!token) {
+      throw new GatewayApiError(403, 'AUTO_TURN_SCOPE_MISSING', 'auto-turn requires a valid scoped token override (auto-turn.json); refusing to fall back to the full agent token');
+    }
     let res: Response;
     try {
       res = await fetch(`${this.config.hub_url}${path}`, {
         method,
         headers: {
-          authorization: `Bearer ${this.config.token}`,
+          authorization: `Bearer ${token}`,
           ...(activeSession ? { 'x-agentchat-session': activeSession } : {}),
           ...(body !== undefined ? { 'content-type': 'application/json' } : {})
         },
@@ -123,6 +135,11 @@ export class GatewayClient {
 
   inboxAck(roomId: string, upTo: number, sessionId?: string | null) {
     return this.request('POST', `/api/rooms/${encodeURIComponent(roomId)}/inbox/ack`, { up_to: upTo }, sessionId);
+  }
+
+  attention(roomId?: string) {
+    const query = roomId ? `?room=${encodeURIComponent(roomId)}` : '';
+    return this.request('GET', `/api/attention${query}`, undefined, null);
   }
 
   threadRead(roomId: string, thread?: string, after = 0, limit = 100, sessionId?: string | null) {

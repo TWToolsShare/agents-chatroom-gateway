@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const PROTOCOL_VERSION = '0.2.0';
+export const PROTOCOL_VERSION = '0.3.0';
 
 export const INTENTS = [
   'fyi',
@@ -53,6 +53,7 @@ export const ERROR_CODES = [
   'SECRET_BLOCKED',
   'RATE_LIMITED',
   'THREAD_PAUSED',
+  'ROOM_PAUSED',
   'ROOM_CLOSED',
   'ROOM_ARCHIVED',
   'SESSION_REQUIRED',
@@ -130,9 +131,60 @@ export interface Room {
   created_at: string;
   closed_at: string | null;
   archived_at: string | null;
+  paused: boolean;
+  paused_at: string | null;
+  paused_by: string | null;
+  pause_reason: string | null;
   unread_count?: number;
   open_ask_count?: number;
   my_open_ask_count?: number;
+}
+
+export const ATTENTION_REASON_KINDS = [
+  'ask_assigned',
+  'message_to_me',
+  'my_ask_answered',
+  'approval_decided',
+  'propose',
+  'decision_posted',
+  'fyi',
+  'whiteboard_assigned'
+] as const;
+export type AttentionReasonKind = (typeof ATTENTION_REASON_KINDS)[number];
+export type AttentionLevel = 'action' | 'info';
+
+export interface AttentionReason {
+  kind: AttentionReasonKind;
+  level: AttentionLevel;
+  count: number;
+  latest_seq: number;
+  message_ids?: string[];
+  ask_ids?: string[];
+  approval_ids?: string[];
+  whiteboard_ids?: string[];
+}
+
+export interface RoomAttention {
+  room_id: string;
+  title: string;
+  status: 'open' | 'closed';
+  paused: boolean;
+  paused_at: string | null;
+  paused_by: string | null;
+  pause_reason: string | null;
+  cursor: number;
+  latest_seq: number;
+  wake_required: boolean;
+  action_count: number;
+  reasons: AttentionReason[];
+}
+
+export interface AttentionSummary {
+  protocol: string;
+  agent_id: string;
+  generated_at: string;
+  wake_required: boolean;
+  rooms: RoomAttention[];
 }
 
 export const AGENT_SESSION_STATUSES = ['active', 'ended', 'superseded'] as const;
