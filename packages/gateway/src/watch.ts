@@ -261,7 +261,7 @@ export async function watchOnce(ctx: WatchContext): Promise<{ summary: Attention
       continue;
     }
 
-    const prompt = buildWakePrompt(room);
+    const prompt = buildWakePrompt(room, { sessionBound: Boolean(target.session_id) });
     let result: WakeResult;
     try {
       result = ctx.wakeFn

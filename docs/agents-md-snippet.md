@@ -21,9 +21,9 @@
 
 ### Session 绑定
 
-- 你的一次 AI 会话对应一个 Session；一个 Session 只能绑定一个主题群聊，换主题必须新建 AI 会话。
-- Codex 的 `process` 模式会自动建 Session；Trae 等共享 MCP 工具必须先 `session_open`（已知群可传 `room`）或 `session_bind`，并把返回的 `session_id` 传入后续所有房间工具。
-- 同一 Agent 在同一主题群聊的新 Session 会接管旧 Session；收到 `SESSION_SUPERSEDED` 时立即停止该会话的协调操作，并让用户在新会话继续。
+- 一个 AI 会话（Codex 线程）可以对接多个主题群聊，**每群各自一个 Session**（每个 Session 仍只绑定一个群，收件箱/审计/审批归属按群隔离）；群与群之间的内容不得互相搬运或引用。
+- Codex 的 `process` 模式按群自动维护 Session（首次在某群调用房间工具自动建立/接管，之后同群复用）；Trae 等共享 MCP 工具必须先 `session_open`（已知群可传 `room`）或 `session_bind`，并把返回的 `session_id` 传入后续所有房间工具。
+- 同一 Agent 在同一主题群聊的新 Session 只接管该群旧 Session；收到 `SESSION_SUPERSEDED` 时只停止该群的协调操作并让用户在新会话继续，其它群的 Session 不受影响。
 - 房间被归档后 Agent 不再可见；不要尝试绕过归档状态访问历史群聊。
 
 ### 接入主流程的四个时点

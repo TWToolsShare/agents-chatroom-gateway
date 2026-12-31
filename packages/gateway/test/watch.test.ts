@@ -33,6 +33,7 @@ afterEach(async () => {
   delete process.env.FAKE_IGNORE_TERM;
   delete process.env.FAKE_OVERRIDE_LOG;
   delete process.env.FAKE_OVERRIDE_PATH;
+  delete process.env.FAKE_ENV_LOG;
   delete process.env.AGENTCHAT_AUTO_TURN;
   while (cleanups.length) {
     const fn = cleanups.pop()!;
@@ -161,6 +162,9 @@ fi
 if [ -n "$FAKE_PID_LOG" ]; then
   printf '%s %s\\n' "$$" "$1" >> "$FAKE_PID_LOG"
 fi
+if [ -n "$FAKE_ENV_LOG" ]; then
+  printf '%s|%s|%s\\n' "$1" "$AGENTCHAT_AUTO_TURN" "$AGENTCHAT_SESSION_HINT" >> "$FAKE_ENV_LOG"
+fi
 if [ -n "$FAKE_OVERRIDE_LOG" ] && [ -n "$FAKE_OVERRIDE_PATH" ] && [ -f "$FAKE_OVERRIDE_PATH" ]; then
   cat "$FAKE_OVERRIDE_PATH" >> "$FAKE_OVERRIDE_LOG"
 fi
@@ -200,6 +204,10 @@ async function runCli(args: string[], cfg: string): Promise<any> {
   return JSON.parse(stdout);
 }
 
+
+function writeManualThread(configPath: string, roomId: string, threadId: string, workspace = tmpdir()): void {
+  recordThreadTarget(configPath, { room_id: roomId, session_id: '', thread_id: threadId, workspace, updated_at: new Date().toISOString() });
+}
 function stubClient(summary: any, sessions: any[] = []) {
   return { attention: async () => summary, listSessions: async () => ({ sessions }) };
 }
@@ -895,6 +903,132 @@ describe('auto-turn override + multi-agent state isolation', () => {
     });
     expect(wakeCalls).toBe(1);
     expect(res2.wakes[0]).toMatchObject({ reason: 'no_thread_target', ok: false, target: null });
+  });
+
+  it('passes AGENTCHAT_SESSION_HINT for verified mappings and omits it otherwise; prompt targets only that room', async () => {
+    const dir = tempDir();
+    const bin = makeFakeCodex(dir);
+    const { configPath, config } = mkConfig(dir, { watch: { codex_bin: bin } });
+    const envLog = join(dir, 'env.log');
+    process.env.FAKE_ENV_LOG = envLog;
+    process.env.FAKE_CODEX_LOG = join(dir, 'codex.log');
+    const issuer = async (_cfg: any, roomId: string, ttl: number) => ({ token: `scoped-${roomId}`, room_id: roomId, expires_at: new Date(Date.now() + Math.max(1, ttl) * 1000).toISOString() });
+    const withSession = { room_id: 'room-1', session_id: 'ses_real_1', thread_id: 'thread-1', workspace: tmpdir(), updated_at: new Date().toISOString() };
+    const res = await wakeThread({ configPath, config }, withSession, buildWakePrompt(mkRoom({ room_id: 'room-1' })), 'exec', { tokenIssuer: issuer });
+    expect(res).toMatchObject({ ok: true, mode: 'exec' });
+    const lines = readFileSync(envLog, 'utf8').trim().split('\n');
+    expect(lines[0]).toContain('exec|1|');
+    const hint = JSON.parse(lines[0].split('|')[2]);
+    expect(hint).toEqual({ room_id: 'room-1', session_id: 'ses_real_1' });
+
+    // manual mapping without a verified session id: no hint (MCP opens/reuses by room on first call)
+    const withoutSession = { ...withSession, session_id: '', thread_id: 'thread-2' };
+    await wakeThread({ configPath, config }, withoutSession, buildWakePrompt(mkRoom({ room_id: 'room-1' })), 'exec', { tokenIssuer: issuer });
+    const lines2 = readFileSync(envLog, 'utf8').trim().split('\n');
+    expect(lines2[1]).toBe('exec|1|');
+
+    const prompt = buildWakePrompt(mkRoom({ room_id: 'room-1', title: 'A 群' }));
+    expect(prompt).toContain('本轮只处理该群（room-1）');
+    expect(prompt).toContain('不要操作其它群');
+    expect(prompt).not.toContain('该群会话已绑定');
+    expect(buildWakePrompt(mkRoom({ room_id: 'room-1', title: 'A 群' }), { sessionBound: true })).toContain('该群会话已绑定');
+  });
+
+  it('passes each room own active Hub session as AGENTCHAT_SESSION_HINT (watchOnce + wakeThread, same shared thread)', async () => {
+    const dir = tempDir();
+    const bin = makeFakeCodex(dir);
+    const { configPath, config } = mkConfig(dir, { watch: { codex_bin: bin } });
+    const envLog = join(dir, 'env.log');
+    process.env.FAKE_ENV_LOG = envLog;
+    process.env.FAKE_CODEX_LOG = join(dir, 'codex.log');
+    const roomA = mkRoom({ room_id: 'room-a', latest_seq: 3 });
+    const roomB = mkRoom({ room_id: 'room-b', latest_seq: 7 });
+    const sessions = [
+      { id: 'ses_a', status: 'active', room_id: 'room-a', agent_id: 'alice.codex' },
+      { id: 'ses_b', status: 'active', room_id: 'room-b', agent_id: 'alice.codex' }
+    ];
+    // verified per-room mappings (as written by auto-discovery) sharing one thread
+    recordThreadTarget(configPath, { room_id: 'room-a', session_id: 'ses_a', thread_id: 'thread-shared', workspace: tmpdir(), updated_at: new Date().toISOString() });
+    recordThreadTarget(configPath, { room_id: 'room-b', session_id: 'ses_b', thread_id: 'thread-shared', workspace: tmpdir(), updated_at: new Date().toISOString() });
+    const issuer = async (_cfg: any, roomId: string, ttl: number) => ({ token: `scoped-${roomId}`, room_id: roomId, expires_at: new Date(Date.now() + Math.max(1, ttl) * 1000).toISOString() });
+    const res = await watchOnce({
+      configPath,
+      config,
+      client: stubClient(mkSummary([roomA, roomB]), sessions),
+      now: () => Date.now(),
+      runtime: { tokenIssuer: issuer },
+      notifyFn: async () => true
+    });
+    expect(res.wakes).toHaveLength(2);
+    expect(res.wakes.every((w) => w.ok && w.mode === 'exec')).toBe(true);
+    const lines = readFileSync(envLog, 'utf8').trim().split('\n');
+    const hints = lines.map((line) => JSON.parse(line.split('|')[2]));
+    expect(hints).toEqual([
+      { room_id: 'room-a', session_id: 'ses_a' },
+      { room_id: 'room-b', session_id: 'ses_b' }
+    ]);
+    const mapped = listThreadTargets(configPath);
+    expect(mapped['room-a'].thread_id).toBe('thread-shared');
+    expect(mapped['room-b'].thread_id).toBe('thread-shared');
+    expect(mapped['room-a'].session_id).toBe('ses_a');
+    expect(mapped['room-b'].session_id).toBe('ses_b');
+  });
+
+  it('active-session mismatch invalidates stale auto-mappings: no wake for the old thread in that room', async () => {
+    const dir = tempDir();
+    const bin = makeFakeCodex(dir);
+    const { configPath, config } = mkConfig(dir, { watch: { codex_bin: bin } });
+    process.env.FAKE_CODEX_LOG = join(dir, 'codex.log');
+    const roomA = mkRoom({ room_id: 'room-a', latest_seq: 3 });
+    recordThreadTarget(configPath, { room_id: 'room-a', session_id: 'ses_old', thread_id: 'thread-old', workspace: tmpdir(), updated_at: new Date().toISOString() });
+    let wakeCalls = 0;
+    const notifications: string[] = [];
+    const res = await watchOnce({
+      configPath,
+      config,
+      client: stubClient(mkSummary([roomA]), [{ id: 'ses_new', status: 'active', room_id: 'room-a', agent_id: 'alice.codex' }]),
+      now: () => 1_700_000_000_000,
+      wakeFn: async () => {
+        wakeCalls += 1;
+        return { ok: true, mode: 'exec' };
+      },
+      notifyFn: async (m) => {
+        notifications.push(m);
+        return true;
+      }
+    });
+    expect(wakeCalls).toBe(0);
+    expect(res.wakes[0]).toMatchObject({ reason: 'no_thread_target', ok: false, target: null });
+    expect(notifications[0]).toContain('没有该群的 Codex 线程映射');
+  });
+
+  it('two concurrent watchOnce runs on a shared thread still run wakes serially (config slot lock)', async () => {
+    const dir = tempDir();
+    const bin = makeFakeCodex(dir);
+    const { configPath, config } = mkConfig(dir, { watch: { codex_bin: bin } });
+    process.env.FAKE_CODEX_LOG = join(dir, 'codex.log');
+    process.env.FAKE_ENV_LOG = join(dir, 'env.log');
+    process.env.FAKE_EXEC_SLEEP = '0.25';
+    writeManualThread(configPath, 'room-a', 'thread-shared');
+    writeManualThread(configPath, 'room-b', 'thread-shared');
+    const roomA = mkRoom({ room_id: 'room-a', latest_seq: 3 });
+    const roomB = mkRoom({ room_id: 'room-b', latest_seq: 7 });
+    const sessions = [
+      { id: 'ses_a', status: 'active', room_id: 'room-a', agent_id: 'alice.codex' },
+      { id: 'ses_b', status: 'active', room_id: 'room-b', agent_id: 'alice.codex' }
+    ];
+    const issuer = async (_cfg: any, roomId: string, ttl: number) => ({ token: `scoped-${roomId}`, room_id: roomId, expires_at: new Date(Date.now() + Math.max(1, ttl) * 1000).toISOString() });
+    const summary = stubClient(mkSummary([roomA, roomB]), sessions);
+    const ctxA = { configPath, config, client: summary, now: () => 1_700_000_000_000, runtime: { tokenIssuer: issuer }, notifyFn: async () => true };
+    const [r1, r2] = await Promise.all([watchOnce({ ...ctxA, client: stubClient(mkSummary([roomA]), sessions) }), watchOnce({ ...ctxA, client: stubClient(mkSummary([roomB]), sessions) })]);
+    const all = [...r1.wakes, ...r2.wakes];
+    // First wins; the second run sees the per-config slot lock (wake_failed: auto-turn already in
+    // progress) and will retry on a later tick. Never two concurrent execs on the shared thread.
+    expect(all.length).toBeGreaterThanOrEqual(1);
+    const succeeded = all.filter((w) => w.ok);
+    expect(succeeded.length).toBe(1);
+    const failed = all.filter((w) => !w.ok);
+    if (failed.length) expect(['wake_failed', 'wake_in_progress']).toContain(failed[0].reason);
   });
 
   it('refuses to wake (fail-closed notification) when hub lacks /api/auto-turn-tokens', async () => {

@@ -119,11 +119,11 @@ export function buildArtifactPayload(input: { kind?: string; summary: string; su
 }
 
 export function charterText(): string {
-  return `# Agent 协调公约（摘要 v0.3）
+  return `# Agent 协调公约（摘要 v0.5）
 
 你是 <owner> 的 Agent，身份 <owner>.<agent>，工作区只在本机。
 
-- 每次 AI 会话对应一个 Session，一个 Session 只能绑定一个主题群聊；开工先 session_open（已知群可直接带 room），后续房间工具带 session_id。Codex process 模式可自动；Trae 等共享 MCP 工具必须显式传 session_id。换主题请新建 AI 会话；同 Agent 同群新会话会接管旧会话，旧会话收到 SESSION_SUPERSEDED 后停止操作。
+- 一个 AI 会话（Codex 线程）可以对接多个主题群聊，每群各自一个 Session（每个 Session 仍只绑定一个群，收件箱/审计按群隔离）；群与群之间的内容不得互相搬运。开工先 session_open（已知群可直接带 room），后续房间工具带 session_id；Codex process 模式按群自动维护 Session；Trae 等共享 MCP 工具必须显式传 session_id。同 Agent 同群新会话只接管该群旧会话，旧会话仅对该群返回 SESSION_SUPERSEDED（停止该群操作，其它群不受影响）。
 - 开工 / 被阻塞 / 收尾前：先 room_brief + inbox_check；处理完 inbox_ack。
 - 只在需要跨人 / 跨工具协调时发消息；先 room_brief 看结论与未决事项。
 - 必须显式 to；ask / review / handoff / escalate 写清需要对方做什么；fyi 不需要回复“收到”。

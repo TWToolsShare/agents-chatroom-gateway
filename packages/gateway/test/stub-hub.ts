@@ -4,6 +4,10 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 export interface StubHub {
   url: string;
   close: () => Promise<void>;
+  requests: Array<{ method: string; path: string; session: string | null }>;
+  sessions: Map<string, any>;
+  sessionsCreated: number;
+  createRoom: (token: string, title: string) => Promise<any>;
 }
 
 function sha256(data: Buffer | string): string {
@@ -83,10 +87,44 @@ export async function createStubHub(): Promise<StubHub> {
     };
   };
 
+  const requests: Array<{ method: string; path: string; session: string | null }> = [];
+  let sessionsCreated = 0;
+  const sessionMatchesRoom = (req: IncomingMessage, res: ServerResponse, principal: Principal, roomId: string): boolean => {
+    if (principal.type !== 'agent') return true;
+    const sid = sessionHeaderOf(req);
+    if (!sid) {
+      fail(res, 400, 'SESSION_REQUIRED', 'agent room operations require session_id');
+      return false;
+    }
+    const session = sessions.get(sid);
+    if (!session || session.agent_id !== principal.id) {
+      fail(res, 409, 'SESSION_NOT_FOUND', 'session not found');
+      return false;
+    }
+    if (session.status === 'superseded') {
+      fail(res, 409, 'SESSION_SUPERSEDED', 'session was superseded');
+      return false;
+    }
+    if (session.status === 'ended') {
+      fail(res, 409, 'SESSION_ENDED', 'session has ended');
+      return false;
+    }
+    if (session.room_id && session.room_id !== roomId) {
+      fail(res, 409, 'SESSION_ALREADY_BOUND', 'session is bound to a different room', { room_id: session.room_id });
+      return false;
+    }
+    return true;
+  };
+  const sessionHeaderOf = (req: IncomingMessage): string | null => {
+    const raw = req.headers['x-agentchat-session'];
+    return typeof raw === 'string' && raw ? raw : null;
+  };
+
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const method = req.method ?? 'GET';
     const seg = url.pathname.split('/').filter(Boolean).map((s) => decodeURIComponent(s));
+    requests.push({ method, path: url.pathname, session: sessionHeaderOf(req) });
 
     if (method === 'GET' && url.pathname === '/health') {
       json(res, 200, { ok: true, protocol: '0.2.0', time: new Date().toISOString() });
@@ -171,8 +209,18 @@ export async function createStubHub(): Promise<StubHub> {
       return;
     }
     if (method === 'POST' && seg[1] === 'sessions' && seg.length === 2) {
-      const session = { id: nextId('sess'), agent_id: principal.id, room_id: body.room ?? null, label: body.label ?? '', status: 'active' };
+      const roomId = body.room ?? null;
+      if (roomId) {
+        // same agent + same room: new session supersedes the old active one (only that room)
+        for (const existing of sessions.values()) {
+          if (existing.agent_id === principal.id && existing.room_id === roomId && existing.status === 'active') {
+            existing.status = 'superseded';
+          }
+        }
+      }
+      const session = { id: nextId('sess'), agent_id: principal.id, room_id: roomId, label: body.label ?? '', status: 'active' };
       sessions.set(session.id, session);
+      sessionsCreated += 1;
       json(res, 201, { session });
       return;
     }
@@ -202,7 +250,13 @@ export async function createStubHub(): Promise<StubHub> {
       return;
     }
     if (method === 'GET' && seg[1] === 'rooms' && seg.length === 2) {
-      json(res, 200, { rooms: roomsFor(principal).map((r) => ({ id: r.id, title: r.title, status: r.status })) });
+      const sid = sessionHeaderOf(req);
+      let list = roomsFor(principal);
+      if (principal.type === 'agent' && sid) {
+        const session = sessions.get(sid);
+        if (session?.room_id) list = list.filter((r) => r.id === session.room_id);
+      }
+      json(res, 200, { rooms: list.map((r) => ({ id: r.id, title: r.title, status: r.status })) });
       return;
     }
 
@@ -212,6 +266,26 @@ export async function createStubHub(): Promise<StubHub> {
       if (!room) {
         fail(res, 404, 'NOT_FOUND', 'room not found');
         return;
+      }
+      const sid = sessionHeaderOf(req);
+      if (sid) {
+        const session = sessions.get(sid);
+        if (!session || session.agent_id !== principal.id) {
+          fail(res, 409, 'SESSION_NOT_FOUND', 'session not found');
+          return;
+        }
+        if (session.status === 'superseded') {
+          fail(res, 409, 'SESSION_SUPERSEDED', 'session was superseded');
+          return;
+        }
+        if (session.status === 'ended') {
+          fail(res, 409, 'SESSION_ENDED', 'session has ended');
+          return;
+        }
+        if (session.room_id && session.room_id !== roomId) {
+          fail(res, 409, 'SESSION_ALREADY_BOUND', 'session is bound to a different room', { room_id: session.room_id });
+          return;
+        }
       }
       if (method === 'GET' && seg.length === 3) {
         json(res, 200, { room, members: [...roomMembers.get(roomId)!], role: 'member', active_sessions: [] });
@@ -465,6 +539,7 @@ export async function createStubHub(): Promise<StubHub> {
         fail(res, 404, 'NOT_FOUND', 'artifact not found');
         return;
       }
+      if (!sessionMatchesRoom(req, res, principal, found.artifact.room_id)) return;
       json(res, 200, found);
       return;
     }
@@ -474,6 +549,7 @@ export async function createStubHub(): Promise<StubHub> {
         fail(res, 404, 'NOT_FOUND', 'approval not found');
         return;
       }
+      if (!sessionMatchesRoom(req, res, principal, approval.room_id)) return;
       json(res, 200, { approval });
       return;
     }
@@ -506,6 +582,19 @@ export async function createStubHub(): Promise<StubHub> {
 
   return {
     url: `http://127.0.0.1:${port}`,
+    requests,
+    sessions,
+    get sessionsCreated() {
+      return sessionsCreated;
+    },
+    createRoom: async (token: string, title: string) => {
+      const res = await fetch(`http://127.0.0.1:${port}/api/rooms`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ title, purpose: 'p', scope_in: 'a', scope_out: 'b' })
+      });
+      return res.json();
+    },
     close: () =>
       new Promise<void>((resolvePromise) => {
         server.close(() => resolvePromise());

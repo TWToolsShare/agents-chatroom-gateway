@@ -53,6 +53,8 @@ interface Env {
   roomId: string;
   aliceDir: string;
   bobDir: string;
+  requests: Array<{ method: string; path: string; session: string | null }>;
+  sessionsCreated: () => number;
 }
 
 const sessionForConfig = new Map<string, string>();
@@ -96,7 +98,7 @@ async function setup(): Promise<Env> {
   const bobSession = (await req(url, 'POST', '/api/sessions', bobAgentToken, { room: roomId, label: 'bob trae' })).data.session.id as string;
   sessionForConfig.set(aliceCfg, aliceSession);
   sessionForConfig.set(bobCfg, bobSession);
-  return { url, aliceToken, aliceCfg, bobCfg, roomId, aliceDir, bobDir };
+  return { url, aliceToken, aliceCfg, bobCfg, roomId, aliceDir, bobDir, requests: stub.requests, sessionsCreated: () => stub.sessionsCreated };
 }
 
 async function cli(args: string[], cfg: string): Promise<any> {
@@ -353,6 +355,242 @@ describe('gateway CLI', () => {
     const decision = await client.callTool({ name: 'message_send', arguments: { room: env.roomId, intent: 'decision', body: 'not allowed' } });
     expect((decision as any).isError).toBe(true);
     expect((decision as any).content[0].text).toContain('decision is not allowed in auto-turn');
+  });
+
+  it('one process-mode thread serves multiple rooms with one independent Hub session per room', async () => {
+    const env = await setup();
+    // second room the agent is a member of
+    const roomB = (await req(env.url, 'POST', '/api/rooms', env.aliceToken, { title: '第二群', purpose: 'p', scope_in: 'a', scope_out: 'b' })).data.room.id as string;
+    const add = await req(env.url, 'POST', `/api/rooms/${roomB}/members`, env.aliceToken, { principal_id: 'alice.codex' });
+    expect(add.status).toBe(201);
+    const transport = new StdioClientTransport({ command: process.execPath, args: [mcpPath, '--config', env.aliceCfg], stderr: 'pipe' });
+    const client = new Client({ name: 'gateway-multiroom-test', version: '0.1.0' });
+    await client.connect(transport);
+    const baseSessions = env.sessionsCreated();
+    cleanups.push(async () => {
+      try {
+        await client.close();
+      } catch {
+        // ignore
+      }
+    });
+    const callText = async (name: string, args: Record<string, unknown> = {}) => {
+      const result = await client.callTool({ name, arguments: args });
+      const content = (result as any).content;
+      return { isError: Boolean((result as any).isError), data: JSON.parse(content[0].text) };
+    };
+    const rooms = await callText('rooms_list');
+    expect(rooms.isError).toBe(false);
+    expect(rooms.data.rooms.map((r: any) => r.id).sort()).toEqual([env.roomId, roomB].sort());
+    const who0 = await callText('whoami');
+    expect(who0.data.process_sessions).toEqual({});
+
+    const inboxA1 = await callText('inbox_check', { room: env.roomId });
+    const inboxB1 = await callText('inbox_check', { room: roomB });
+    expect(inboxA1.isError).toBe(false);
+    expect(inboxB1.isError).toBe(false);
+    const who1 = await callText('whoami');
+    const sesA = who1.data.process_sessions[env.roomId];
+    const sesB = who1.data.process_sessions[roomB];
+    expect(sesA).toBeTruthy();
+    expect(sesB).toBeTruthy();
+    expect(sesA).not.toBe(sesB);
+    expect(env.sessionsCreated() - baseSessions).toBe(2);
+    // repeat calls reuse the same per-room session (no new session_open)
+    await callText('inbox_check', { room: env.roomId });
+    await callText('inbox_check', { room: roomB });
+    expect(env.sessionsCreated() - baseSessions).toBe(2);
+
+    // room-scoped calls carry their own session header
+    await callText('message_send', { room: env.roomId, intent: 'fyi', body: 'from A' });
+    await callText('message_send', { room: roomB, intent: 'fyi', body: 'from B' });
+    const sentA = env.requests.filter((r) => r.path === `/api/rooms/${env.roomId}/messages` && r.method === 'POST').map((r) => r.session);
+    const sentB = env.requests.filter((r) => r.path === `/api/rooms/${roomB}/messages` && r.method === 'POST').map((r) => r.session);
+    expect(sentA).toEqual([sesA]);
+    expect(sentB).toEqual([sesB]);
+    // explicit session_id wins over the automatic per-room mapping
+    const explicit = await client.callTool({ name: 'inbox_check', arguments: { room: env.roomId, session_id: sesB } });
+    expect((explicit as any).isError).toBe(true);
+    expect((explicit as any).content[0].text).toContain('SESSION_ALREADY_BOUND');
+
+    // ending session A leaves session B intact
+    const ended = await callText('session_end', { session_id: sesA });
+    expect(ended.isError).toBe(false);
+    const who2 = await callText('whoami');
+    expect(who2.data.process_sessions[env.roomId]).toBeUndefined();
+    expect(who2.data.process_sessions[roomB]).toBe(sesB);
+    const afterEnd = await callText('inbox_check', { room: roomB });
+    expect(afterEnd.isError).toBe(false);
+    // ended room A stays tombstoned: further calls keep returning SESSION_ENDED (no silent reopen);
+    // B keeps its original session untouched
+    const againA = await callText('inbox_check', { room: env.roomId });
+    expect(againA.isError).toBe(true);
+    expect(againA.data.error.code).toBe('SESSION_ENDED');
+    const stillB = await callText('inbox_check', { room: roomB });
+    expect(stillB.isError).toBe(false);
+    expect(env.sessionsCreated() - baseSessions).toBe(2);
+    // an explicit session_open(room) clears the tombstone and registers a fresh session
+    const reopened = await callText('session_open', { room: env.roomId });
+    expect(reopened.isError).toBe(false);
+    const who3 = await callText('whoami');
+    expect(who3.data.process_sessions[env.roomId]).toBe(reopened.data.session.id);
+    expect(who3.data.process_sessions[roomB]).toBe(sesB);
+    const afterReopen = await callText('inbox_check', { room: env.roomId });
+    expect(afterReopen.isError).toBe(false);
+    // session_open with room registers that room's mapping in process mode
+    const opened = await callText('session_open', { room: roomB });
+    expect(opened.isError).toBe(false);
+    const who4 = await callText('whoami');
+    expect(who4.data.process_sessions[roomB]).toBe(opened.data.session.id);
+  });
+
+  it('a superseded thread keeps failing on that room without stealing it back; other rooms and the new thread are unaffected', async () => {
+    const env = await setup();
+    const roomB = (await req(env.url, 'POST', '/api/rooms', env.aliceToken, { title: 'B 群', purpose: 'p', scope_in: 'a', scope_out: 'b' })).data.room.id as string;
+    await req(env.url, 'POST', `/api/rooms/${roomB}/members`, env.aliceToken, { principal_id: 'alice.codex' });
+    const mk = async (name: string) => {
+      const transport = new StdioClientTransport({ command: process.execPath, args: [mcpPath, '--config', env.aliceCfg], stderr: 'pipe' });
+      const client = new Client({ name, version: '0.1.0' });
+      await client.connect(transport);
+      cleanups.push(async () => {
+        try {
+          await client.close();
+        } catch {
+          // ignore
+        }
+      });
+      return client;
+    };
+    const callOf = (client: any) => async (name: string, args: Record<string, unknown> = {}) => {
+      const r = await client.callTool({ name, arguments: args });
+      return { isError: Boolean((r as any).isError), data: JSON.parse((r as any).content[0].text) };
+    };
+    const c1 = await mk('old-thread');
+    const call1 = callOf(c1);
+    await call1('inbox_check', { room: env.roomId });
+    await call1('inbox_check', { room: roomB });
+    const who1 = await call1('whoami');
+    const sesA1 = who1.data.process_sessions[env.roomId];
+    const sesB1 = who1.data.process_sessions[roomB];
+
+    // new thread in room A takes over room A's session
+    const c2 = await mk('new-thread');
+    const call2 = callOf(c2);
+    await call2('inbox_check', { room: env.roomId });
+    const who2 = await call2('whoami');
+    const sesA2 = who2.data.process_sessions[env.roomId];
+    expect(sesA2).not.toBe(sesA1);
+
+    // old thread: room A keeps failing with SESSION_SUPERSEDED on repeated calls (no reopen / no steal back)
+    for (let i = 0; i < 3; i++) {
+      const res = await call1('inbox_check', { room: env.roomId });
+      expect(res.isError).toBe(true);
+      expect(res.data.error.code).toBe('SESSION_SUPERSEDED');
+    }
+    // the new thread's session is still active in Hub
+    const sessions = (await req(env.url, 'GET', '/api/sessions', JSON.parse(readFileSync(env.aliceCfg, 'utf8')).token)).data.sessions;
+    const rowA1 = sessions.find((s: any) => s.id === sesA1);
+    const rowA2 = sessions.find((s: any) => s.id === sesA2);
+    expect(rowA1.status).toBe('superseded');
+    expect(rowA2.status).toBe('active');
+    expect(sessions.filter((s: any) => s.status === 'active' && s.room_id === env.roomId)).toHaveLength(1);
+    expect((await call2('inbox_check', { room: env.roomId })).isError).toBe(false);
+    // old thread's room B session is untouched
+    expect((await call1('inbox_check', { room: roomB })).isError).toBe(false);
+    expect((await call1('whoami')).data.process_sessions[roomB]).toBe(sesB1);
+  });
+
+  it('honours AGENTCHAT_SESSION_HINT (reuses the woke room session and never opens a duplicate)', async () => {
+    const env = await setup();
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [mcpPath, '--config', env.aliceCfg],
+      stderr: 'pipe',
+      env: { ...process.env, AGENTCHAT_SESSION_HINT: JSON.stringify({ room_id: env.roomId, session_id: 'sess_hint_fixed' }) } as Record<string, string>
+    });
+    const client = new Client({ name: 'gateway-hint-test', version: '0.1.0' });
+    await client.connect(transport);
+    const baseSessions = env.sessionsCreated();
+    cleanups.push(async () => {
+      try {
+        await client.close();
+      } catch {
+        // ignore
+      }
+    });
+    // stub doesn't know sess_hint_fixed -> SESSION_NOT_FOUND proves the hint session was sent
+    const hintRes = await client.callTool({ name: 'inbox_check', arguments: { room: env.roomId } });
+    expect((hintRes as any).isError).toBe(true);
+    expect((hintRes as any).content[0].text).toContain('SESSION_NOT_FOUND');
+    const header = env.requests.filter((r) => r.path === `/api/rooms/${env.roomId}/inbox`).map((r) => r.session);
+    expect(header).toEqual(['sess_hint_fixed']);
+    expect(env.sessionsCreated() - baseSessions).toBe(0);
+    // the invalid hint session was cleared; the next call opens a real session
+    const retry = await client.callTool({ name: 'inbox_check', arguments: { room: env.roomId } });
+    expect((retry as any).isError).not.toBe(true);
+    expect(env.sessionsCreated() - baseSessions).toBe(1);
+  });
+
+  it('locates by-id resources across room sessions (artifact_pull, approval_check, whiteboard_update)', async () => {
+    const env = await setup();
+    // prepare: publish artifact in room A, create approval in room A, create whiteboard item in room A
+    const spec = join(env.aliceDir, 'a.md');
+    writeFileSync(spec, '# a\n', 'utf8');
+    const pub = await cli(['publish', env.roomId, '--kind', 'contract', '--summary', 's', '--files', spec], env.aliceCfg);
+    const artifactId = pub.artifact.id;
+    const apr = await cli(['approval-request', env.roomId, '--action', 'deploy', '--target', 'test', '--summary', 's', '--risk', '低', '--digest', 'sha256:abc'], env.aliceCfg);
+    const approvalId = apr.approval.id;
+    const wb = await cli(['wb', 'add', env.roomId, '--kind', 'note', '--text', 'n'], env.aliceCfg);
+    const wbId = wb.item.id;
+
+    // bob's MCP has no room session yet: by-id tools without room should fail with a clear hint
+    const transport = new StdioClientTransport({ command: process.execPath, args: [mcpPath, '--config', env.aliceCfg], stderr: 'pipe' });
+    const client = new Client({ name: 'gateway-byid-test', version: '0.1.0' });
+    await client.connect(transport);
+    cleanups.push(async () => {
+      try {
+        await client.close();
+      } catch {
+        // ignore
+      }
+    });
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const result = await client.callTool({ name, arguments: args });
+      return { isError: Boolean((result as any).isError), text: (result as any).content[0].text as string };
+    };
+    const noSession = await call('approval_check', { approval_id: approvalId });
+    expect(noSession.isError).toBe(true);
+    expect(noSession.text).toContain('SESSION_REQUIRED');
+    // with an explicit room, bob's MCP resolves that room's session and succeeds
+    const byRoom = await call('artifact_pull', { artifact_id: artifactId, room: env.roomId });
+    expect(byRoom.isError, byRoom.text).toBe(false);
+    expect(byRoom.text).toContain('verified');
+    expect((await call('approval_check', { approval_id: approvalId, room: env.roomId })).isError).toBe(false);
+    // without room: auto-probes the known room session
+    expect((await call('whiteboard_get', { item_id: wbId })).isError).toBe(false);
+    expect((await call('whiteboard_update', { item_id: wbId, expected_version: 1, text: 'n2' })).isError).toBe(false);
+    expect((await call('approval_check', { approval_id: approvalId })).isError).toBe(false);
+  });
+
+  it('explicit mode (trae) still requires an explicit session_id for room tools', async () => {
+    const env = await setup();
+    const transport = new StdioClientTransport({ command: process.execPath, args: [mcpPath, '--config', env.bobCfg], stderr: 'pipe' });
+    const client = new Client({ name: 'gateway-explicit-test', version: '0.1.0' });
+    await client.connect(transport);
+    cleanups.push(async () => {
+      try {
+        await client.close();
+      } catch {
+        // ignore
+      }
+    });
+    const missing = await client.callTool({ name: 'inbox_check', arguments: { room: env.roomId } });
+    expect((missing as any).isError).toBe(true);
+    expect((missing as any).content[0].text).toContain('SESSION_REQUIRED');
+    // explicit session_id works as before
+    const bobSession = sessionForConfig.get(env.bobCfg);
+    const ok = await client.callTool({ name: 'inbox_check', arguments: { room: env.roomId, session_id: bobSession } });
+    expect((ok as any).isError).not.toBe(true);
   });
 
   it('MCP fails closed (exposes zero tools) when AGENTCHAT_AUTO_TURN=1 but no scoped override exists', async () => {
