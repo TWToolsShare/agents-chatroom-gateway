@@ -154,6 +154,19 @@ async function fireNotify(ctx: WatchContext, message: string): Promise<void> {
   }
 }
 
+async function findActiveSessionId(ctx: WatchContext, roomId: string): Promise<string | null> {
+  const lister = (ctx.client as any).listSessions;
+  if (typeof lister !== 'function') return null;
+  try {
+    const res = await lister.call(ctx.client);
+    const sessions: any[] = Array.isArray(res) ? res : (res?.sessions ?? []);
+    const active = sessions.find((s) => s && s.status === 'active' && s.room_id === roomId && (!s.agent_id || s.agent_id === ctx.config.agent_id));
+    return active?.id ? String(active.id) : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function watchOnce(ctx: WatchContext): Promise<{ summary: AttentionSummary; wakes: WakeDecision[]; state: WatchState }> {
   const nowMs = (ctx.now ?? Date.now)();
   const summary = await ctx.client.attention();
@@ -198,21 +211,32 @@ export async function watchOnce(ctx: WatchContext): Promise<{ summary: Attention
     }
 
     let target = getThreadTarget(ctx.configPath, room.room_id);
-    if (!target && ctx.autoDiscover !== false) {
-      const found = discoverCodexThreadForRoom(room.room_id);
-      if (found) {
-        try {
-          recordThreadTarget(ctx.configPath, {
+    if (ctx.autoDiscover !== false) {
+      // Exact room <-> session <-> thread correspondence: find the Hub active session bound to
+      // this room, then locate the Codex thread whose rollout contains that exact session id.
+      // Never guess by room name alone; stale auto-mappings for a superseded session are dropped.
+      const activeSessionId = await findActiveSessionId(ctx, room.room_id);
+      const staleAutoMapping = Boolean(target && target.session_id && activeSessionId && target.session_id !== activeSessionId);
+      if (activeSessionId && (!target || staleAutoMapping)) {
+        const found = discoverCodexThreadForRoom(room.room_id, { sessionId: activeSessionId });
+        if (found) {
+          const next: ThreadTarget = {
             room_id: room.room_id,
-            session_id: '',
+            session_id: activeSessionId,
             thread_id: found.thread_id,
             workspace: found.workspace,
             updated_at: new Date(nowMs).toISOString()
-          });
-          log(`[watch] auto-discovered codex thread=${found.thread_id} for room=${room.room_id}`);
-          target = getThreadTarget(ctx.configPath, room.room_id);
-        } catch {
-          target = { room_id: room.room_id, session_id: '', thread_id: found.thread_id, workspace: found.workspace, updated_at: new Date(nowMs).toISOString() };
+          };
+          try {
+            recordThreadTarget(ctx.configPath, next);
+            target = getThreadTarget(ctx.configPath, room.room_id);
+          } catch {
+            target = next;
+          }
+          log(`[watch] auto-discovered codex thread=${found.thread_id} for room=${room.room_id} session=${activeSessionId}`);
+        } else if (staleAutoMapping) {
+          log(`[watch] active session changed for room=${room.room_id} (session=${activeSessionId}); previous thread mapping is stale, refusing to wake it`);
+          target = null;
         }
       }
     }

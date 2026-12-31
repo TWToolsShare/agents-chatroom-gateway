@@ -14,6 +14,8 @@ export interface DiscoveryOptions {
   codexHome?: string;
   maxAgeDays?: number;
   maxFiles?: number;
+  /** Hub agent session id bound to the room; required for an exact, non-guessing match. */
+  sessionId?: string;
 }
 
 function codexSessionsDir(codexHome?: string): string {
@@ -92,6 +94,10 @@ function lastUserPromptAt(file: string): string | null {
  * without requiring CODEX_THREAD_ID in the MCP environment.
  */
 export function discoverCodexThreadForRoom(roomId: string, opts: DiscoveryOptions = {}): DiscoveredThread | null {
+  const sessionId = opts.sessionId;
+  // Exact matching only: without the Hub session id we refuse to guess a thread, because a
+  // wrong guess would wake an unrelated conversation. Callers fall back to a human notification.
+  if (!sessionId) return null;
   const maxAgeDays = opts.maxAgeDays ?? 7;
   const maxFiles = opts.maxFiles ?? 200;
   const cutoffMs = Date.now() - maxAgeDays * 86_400_000;
@@ -104,19 +110,40 @@ export function discoverCodexThreadForRoom(roomId: string, opts: DiscoveryOption
     } catch {
       continue;
     }
-    if (!content.includes('"agentchat"') || !content.includes(roomId)) continue;
+    // The rollout must show the agentchat MCP tool output containing this exact Hub session id
+    // (and the room), which is only true for the Codex thread that created/took over the session.
+    if (!(content.includes('mcp__agentchat') || content.includes('"agentchat"')) || !content.includes(roomId)) continue;
+    if (!hasSessionOpenObject(content, sessionId)) continue;
+    const roomBound = true;
     const name = file.split('/').pop() ?? '';
     const threadId = /^(rollout-\d{4}-\d{2}-\d{2}T[\d-]+)-(?<id>[0-9a-f-]{36})\.jsonl$/.exec(name)?.groups?.id;
     if (!threadId) continue;
     // Rank by whether the thread actually made agentchat MCP calls for this room and by how
     // recently the human last talked to it; sessions that only mention the id incidentally
     // (logs, diffs, tool outputs) rank lower.
-    const roomCallPattern = new RegExp(`"namespace"\\s*:\\s*"mcp__agentchat"[^\\n]*${roomId}|${roomId}[^\\n]*"namespace"\\s*:\\s*"mcp__agentchat"`);
-    const hasRoomCall = roomCallPattern.test(content);
     const lastPrompt = lastUserPromptAt(file);
-    matches.push({ thread: { thread_id: threadId, workspace: workspaceOf(file), file, mtime_ms: mtime, last_user_prompt_at: lastPrompt }, score: hasRoomCall ? 10 : 0 });
+    matches.push({ thread: { thread_id: threadId, workspace: workspaceOf(file), file, mtime_ms: mtime, last_user_prompt_at: lastPrompt }, score: roomBound ? 10 : 0 });
   }
   const promptTs = (t: DiscoveredThread): number => (t.last_user_prompt_at ? Date.parse(t.last_user_prompt_at) || 0 : 0);
   matches.sort((a, b) => b.score - a.score || promptTs(b.thread) - promptTs(a.thread) || b.thread.mtime_ms - a.thread.mtime_ms);
   return matches[0]?.thread ?? null;
+}
+
+/**
+ * True only when the rollout contains a serialized MCP result of the form
+ * { "session": { "id": "ses_...", ... } } (session_open / session_bind / takeover),
+ * which proves this thread owns that Hub session. A plain mention of the id in prose,
+ * logs, or `session list` output does not satisfy the `\"session\":` prefix check.
+ */
+function hasSessionOpenObject(content: string, sessionId: string): boolean {
+  const markers = [`\\"id\\": \\"${sessionId}\\"`, `\\"id\\":\\"${sessionId}\\"`];
+  for (const marker of markers) {
+    let idx = content.indexOf(marker);
+    while (idx !== -1) {
+      const before = content.slice(Math.max(0, idx - 160), idx);
+      if (before.includes('\\"session\\":')) return true;
+      idx = content.indexOf(marker, idx + marker.length);
+    }
+  }
+  return false;
 }

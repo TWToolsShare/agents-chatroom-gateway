@@ -200,8 +200,8 @@ async function runCli(args: string[], cfg: string): Promise<any> {
   return JSON.parse(stdout);
 }
 
-function stubClient(summary: any) {
-  return { attention: async () => summary };
+function stubClient(summary: any, sessions: any[] = []) {
+  return { attention: async () => summary, listSessions: async () => ({ sessions }) };
 }
 
 describe('gateway attention CLI + watch sentinel', () => {
@@ -822,7 +822,7 @@ describe('auto-turn override + multi-agent state isolation', () => {
     expect(await first).toMatchObject({ ok: true, mode: 'exec' });
   });
 
-  it('auto-discovers the codex thread from recent rollouts when no mapping exists', async () => {
+  it('auto-discovers the codex thread by exact Hub session id and refuses stale mappings', async () => {
     const dir = tempDir();
     const codexHome = tempDir('agents-chatroom-codexhome-');
     process.env.CODEX_HOME = codexHome;
@@ -832,31 +832,43 @@ describe('auto-turn override + multi-agent state isolation', () => {
     const sessionsDir = join(codexHome, 'sessions', '2027', '01', '01');
     mkdirSync(sessionsDir, { recursive: true });
     const threadId = '0123abcd-0000-1111-2222-333344445555';
+    const sessionId = 'ses_exact_123';
     const rollout = join(sessionsDir, `rollout-2027-01-01T00-00-00-${threadId}.jsonl`);
-    writeFileSync(rollout, `${JSON.stringify({ cwd: '/tmp/ws-x' })}\n${JSON.stringify({ type: 'mcp_tool_call', server: 'agentchat', arguments: { room: 'room-disc' } })}\n`, 'utf8');
-    // Older file in a different thread: discovery must prefer the newest matching rollout.
-    const oldDir = join(codexHome, 'sessions', '2020', '01', '01');
-    mkdirSync(oldDir, { recursive: true });
-    const oldFile = join(oldDir, 'rollout-2020-01-01T00-00-00-9999ffff-0000-1111-2222-333344445555.jsonl');
-    writeFileSync(oldFile, `${JSON.stringify({ cwd: '/tmp/old' })}\n${JSON.stringify({ server: 'agentchat', arguments: { room: 'room-disc' } })}\n`, 'utf8');
-    // 显式让新文件更新（避免同毫秒 mtime 相同导致排序靠目录名）
+    writeFileSync(
+      rollout,
+      [
+        JSON.stringify({ cwd: '/tmp/ws-x' }),
+        JSON.stringify({ type: 'response_item', payload: { type: 'function_call', namespace: 'mcp__agentchat', name: 'inbox_check', arguments: JSON.stringify({ room: 'room-disc' }) } }),
+        JSON.stringify({ type: 'response_item', payload: { type: 'function_call_output', output: JSON.stringify({ session: { id: sessionId, room_id: 'room-disc', agent_id: 'alice.codex' } }) } })
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    // Another rollout that only mentions the room (wrong thread) must never be chosen.
+    const otherDir = join(codexHome, 'sessions', '2027', '01', '02');
+    mkdirSync(otherDir, { recursive: true });
+    writeFileSync(
+      join(otherDir, 'rollout-2027-01-02T00-00-00-9999ffff-0000-1111-2222-333344445555.jsonl'),
+      `${JSON.stringify({ cwd: '/tmp/other' })}\n${JSON.stringify({ server: 'agentchat', room: 'room-disc' })}\n`,
+      'utf8'
+    );
     const t = Date.now() + 1000;
     utimesSync(rollout, t / 1000, t / 1000);
-    const o = Date.now() - 86_400_000 * 30;
-    utimesSync(oldFile, o / 1000, o / 1000);
 
-    const discovered = discoverCodexThreadForRoom('room-disc', { codexHome });
+    // no session id -> refuse to guess
+    expect(discoverCodexThreadForRoom('room-disc', { codexHome })).toBeNull();
+    const discovered = discoverCodexThreadForRoom('room-disc', { codexHome, sessionId });
     expect(discovered).toMatchObject({ thread_id: threadId, workspace: '/tmp/ws-x' });
-    expect(discoverCodexThreadForRoom('room-unknown', { codexHome })).toBeNull();
+    expect(discoverCodexThreadForRoom('room-unknown', { codexHome, sessionId })).toBeNull();
+    expect(discoverCodexThreadForRoom('room-disc', { codexHome, sessionId: 'ses_other' })).toBeNull();
 
-    // watchOnce should persist the discovery instead of notifying "no_thread_target"
     const { configPath, config } = mkConfig(dir);
+    const activeSessions = [{ id: sessionId, status: 'active', room_id: 'room-disc', agent_id: 'alice.codex' }];
     let wakeCalls = 0;
     const res = await watchOnce({
       configPath,
       config,
-      client: stubClient(mkSummary([mkRoom({ room_id: 'room-disc', latest_seq: 9 })])),
-      now: () => 1_700_000_000_000,
+      client: stubClient(mkSummary([mkRoom({ room_id: 'room-disc', latest_seq: 9 })]), activeSessions),
+      now: () => Date.now(),
       wakeFn: async (target) => {
         wakeCalls += 1;
         expect(target.thread_id).toBe(threadId);
@@ -866,7 +878,23 @@ describe('auto-turn override + multi-agent state isolation', () => {
     });
     expect(wakeCalls).toBe(1);
     expect(res.wakes[0]).toMatchObject({ reason: 'woke', ok: true });
-    expect(getThreadTarget(configPath, 'room-disc')?.thread_id).toBe(threadId);
+    expect(getThreadTarget(configPath, 'room-disc')).toMatchObject({ thread_id: threadId, session_id: sessionId });
+
+    // New active session (human opened a new thread): old auto-mapping must NOT be woken;
+    // without a discovered thread for the new session we refuse and stay on notification.
+    const res2 = await watchOnce({
+      configPath,
+      config,
+      client: stubClient(mkSummary([mkRoom({ room_id: 'room-disc', latest_seq: 10 })]), [{ id: 'ses_new_thread', status: 'active', room_id: 'room-disc', agent_id: 'alice.codex' }]),
+      now: () => Date.now() + 120_000,
+      wakeFn: async () => {
+        wakeCalls += 1;
+        return { ok: true, mode: 'exec' };
+      },
+      notifyFn: async () => true
+    });
+    expect(wakeCalls).toBe(1);
+    expect(res2.wakes[0]).toMatchObject({ reason: 'no_thread_target', ok: false, target: null });
   });
 
   it('refuses to wake (fail-closed notification) when hub lacks /api/auto-turn-tokens', async () => {
