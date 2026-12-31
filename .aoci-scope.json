@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "ruleset": "weave-aoci-baseline@2.0.0",
+  "profile": "production",
+  "observePolicy": "informational",
+  "rules": [
+    {
+      "id": "excl-aoci-tests",
+      "action": "exclude",
+      "patternKind": "glob",
+      "pattern": "**/test/**",
+      "reason": "测试代码，认知可由结构图谱反推，不建条目"
+    },
+    {
+      "id": "excl-aoci-tests-unit",
+      "action": "exclude",
+      "patternKind": "glob",
+      "pattern": "**/*.test.*",
+      "reason": "单测文件，同上"
+    },
+    {
+      "id": "excl-aoci-tests-spec",
+      "action": "exclude",
+      "patternKind": "glob",
+      "pattern": "**/*.spec.*",
+      "reason": "规格/e2e 测试文件，同上"
+    },
+    {
+      "id": "excl-aoci-tests-js",
+      "action": "exclude",
+      "patternKind": "glob",
+      "pattern": "**/__tests__/**",
+      "reason": "前端单测目录，同上"
+    },
+    {
+      "id": "excl-aoci-scaffold",
+      "action": "exclude",
+      "patternKind": "glob",
+      "pattern": ".scaffold/**",
+      "reason": "脚手架落痕与升级报告，非工程认知"
+    }
+  ]
+}

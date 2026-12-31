@@ -1,0 +1,6 @@
+{
+  "aociBaseline": "2.0.0",
+  "profile": "production",
+  "ruleset": "weave-aoci-baseline@2.0.0",
+  "appliedAt": "2026-12-31"
+}
