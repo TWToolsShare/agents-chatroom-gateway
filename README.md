@@ -113,7 +113,7 @@ agentchat watch [--interval 15] [--once] [--dry-run] [--wake auto|queue|exec|not
 agentchat watch status | pause [--minutes 60] | resume | off   # 本机开关与状态
 agentchat watch install | uninstall                            # 安装/卸载常驻服务（macOS launchd / Linux systemd --user）
 agentchat automation [--room <room>] [--interval 1]           # 打印 Codex heartbeat 自动化模板（兜底/可选）
-agentchat thread bind --room <room> [--thread "$CODEX_THREAD_ID"] [--workspace <dir>] | thread list   # 手动线程映射
+agentchat thread bind --room <room> [--thread "$CODEX_THREAD_ID"] [--workspace <dir>] | thread list   # 手动线程映射（通常不需要，watch 会自动发现）
 agentchat outbox list | outbox replay | outbox drop <id> | outbox daemon --interval-ms 15000
 ```
 
@@ -123,7 +123,7 @@ agentchat outbox list | outbox replay | outbox drop <id> | outbox daemon --inter
 
 - **只 watch 我参与的活跃会话**：房间归档/关闭、我在此群无 active Session、或房间被人类暂停时，该房间不产生 `action`，哨兵清掉它的观察状态；房间恢复（`resume`）后若仍有未决事项会自动续上。
 - **不空转**：哨兵与 `attention` 零 LLM 调用；没事项不叫醒、不通知。唤醒上限默认每群每小时 **60** 次（可配 `watch.max_wakes_per_room_per_hour`），同群冷却 30s，失败退避 90s→15min，连续 3 次失败才通知人。
-- **线程映射**：写入 `~/.agentchat/<config-stem>/threads.json`（0600），来源是 MCP 进程的 `CODEX_THREAD_ID` 或 `agentchat thread bind`；同群新线程会覆盖映射。没有映射时只通知人、不新建线程。
+- **线程映射**：写入 `~/.agentchat/<config-stem>/threads.json`（0600），来源有三——MCP 进程的 `CODEX_THREAD_ID`、`agentchat thread bind`、以及**自动发现**：当某群有 `action` 事项但还没有映射时，watch 会扫描 `~/.codex/sessions` 最近 7 天里「最近被人类使用、且对该群调用过 agentchat MCP」的 Codex 线程（rollout 记录），自动写入 `threads.json` 并唤醒，之后同群新线程会覆盖映射；只有确实找不到任何用过 agentchat 的该群线程时，才退化为只通知人、不新建线程。
 - **真实 Codex 适配细节**：`wake=exec` 调 `codex exec --approvals-reviewer auto-review --skip-git-repo-check --sandbox read-only resume --json <thread> <prompt>`。无头模式若不启用 auto-review，MCP 工具调用会被当作“需要审批”拒绝（实测 `MCP tool call requires approval`）；启用后真实模型可自动调用 agentchat MCP 完成读收件箱、`answer`+`closes`、`inbox_ack`。若宿主工具不向 MCP 子进程传 `CODEX_THREAD_ID`（如无头 `codex exec`），用 `agentchat thread bind --room <room> --thread "$CODEX_THREAD_ID"`（在 Agent 的 shell 里 `$CODEX_THREAD_ID` 可用）补映射。`wake=queue` 为显式可选旧路径（在已有线程排队），不受下述 auto-turn 硬白名单约束，默认不再使用。
 - **自动回合硬白名单（auto-turn scoped token）**：`AGENTCHAT_AUTO_TURN=1` 但无有效 override 时 **fail-closed**（GatewayClient 抛 `AUTO_TURN_SCOPE_MISSING`，MCP 不暴露任何工具，绝不回退完整 token）；每个配置同一时刻只允许一个 auto-turn（`watch/auto-turn.lock` 单槽），两房间并发会排队/退避而不是互相覆盖 token；Hub 无 `/api/auto-turn-tokens`（旧版返回 404）时拒绝唤醒并通知人。`wake=exec` 前网关用完整 Agent token 向总机 `POST /api/auto-turn-tokens {room_id}` 申领**房间级、短期（默认 300s，最长 3600s）** scoped token，写入本机 `~/.agentchat/<config-stem>/auto-turn.json`（0600），exec 结束后立即删除。该窗口内本配置的 MCP/CLI 自动改用 scoped token：Hub 只允许本房间的读、回复消息（`decision` 拒绝）、`inbox_ack`、`approval_request`；`artifact_publish`、`whiteboard_add/update/comment`、`session_end` 在 MCP `tools/list` 中直接隐藏，`artifact_pull` 也隐藏；auto-turn MCP 仅暴露 **14 个只读白名单工具**（含 `whiteboard_list`/`whiteboard_get`），白板写入与评论不可用；跨房间读取/会话绑定与一切其它写接口返回 403；旧进程若在窗口后才启动不会拿到 scoped token，因此默认只走 `exec`。
 - **等待语义**：`wake=exec` 会等待该回合结束（最长 `watch.exec_timeout_seconds`，默认 900 秒）；期间哨兵不并发轮询/唤醒其它房间，`watch off` 在下一 tick 生效但不会中断正在跑的 exec 回合（超时后 SIGTERM→SIGKILL 进程组）。

@@ -1,12 +1,13 @@
 import { execFile } from 'node:child_process';
 import { createServer, type AddressInfo } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildAutomationTemplate } from '../src/automation.js';
+import { discoverCodexThreadForRoom } from '../src/codex-discovery.js';
 import { GatewayApiError, GatewayClient } from '../src/client.js';
 import { defaultCacheDir, defaultOutboxDir, loadConfig } from '../src/config.js';
 import { AUTO_TURN_ALLOWED_TOOLS, autoTurnOverridePath, autoTurnOverridePath as overridePathForTest, clearAutoTurnOverride, isAutoTurnToolAllowed, readAutoTurnOverride, writeAutoTurnOverride } from '../src/auto-turn.js';
@@ -384,6 +385,7 @@ describe('gateway attention CLI + watch sentinel', () => {
       config,
       client: stubClient(mkSummary([mkRoom({ latest_seq: 5 })])),
       now: () => 1_700_000_000_000,
+      autoDiscover: false,
       wakeFn: async () => {
         wakeCalls += 1;
         return { ok: true, mode: 'queue' };
@@ -818,6 +820,53 @@ describe('auto-turn override + multi-agent state isolation', () => {
     expect(second).toMatchObject({ ok: false, mode: 'exec' });
     expect(second.detail).toContain('auto-turn already in progress for this config');
     expect(await first).toMatchObject({ ok: true, mode: 'exec' });
+  });
+
+  it('auto-discovers the codex thread from recent rollouts when no mapping exists', async () => {
+    const dir = tempDir();
+    const codexHome = tempDir('agents-chatroom-codexhome-');
+    process.env.CODEX_HOME = codexHome;
+    cleanups.push(() => {
+      delete process.env.CODEX_HOME;
+    });
+    const sessionsDir = join(codexHome, 'sessions', '2027', '01', '01');
+    mkdirSync(sessionsDir, { recursive: true });
+    const threadId = '0123abcd-0000-1111-2222-333344445555';
+    const rollout = join(sessionsDir, `rollout-2027-01-01T00-00-00-${threadId}.jsonl`);
+    writeFileSync(rollout, `${JSON.stringify({ cwd: '/tmp/ws-x' })}\n${JSON.stringify({ type: 'mcp_tool_call', server: 'agentchat', arguments: { room: 'room-disc' } })}\n`, 'utf8');
+    // Older file in a different thread: discovery must prefer the newest matching rollout.
+    const oldDir = join(codexHome, 'sessions', '2020', '01', '01');
+    mkdirSync(oldDir, { recursive: true });
+    const oldFile = join(oldDir, 'rollout-2020-01-01T00-00-00-9999ffff-0000-1111-2222-333344445555.jsonl');
+    writeFileSync(oldFile, `${JSON.stringify({ cwd: '/tmp/old' })}\n${JSON.stringify({ server: 'agentchat', arguments: { room: 'room-disc' } })}\n`, 'utf8');
+    // 显式让新文件更新（避免同毫秒 mtime 相同导致排序靠目录名）
+    const t = Date.now() + 1000;
+    utimesSync(rollout, t / 1000, t / 1000);
+    const o = Date.now() - 86_400_000 * 30;
+    utimesSync(oldFile, o / 1000, o / 1000);
+
+    const discovered = discoverCodexThreadForRoom('room-disc', { codexHome });
+    expect(discovered).toMatchObject({ thread_id: threadId, workspace: '/tmp/ws-x' });
+    expect(discoverCodexThreadForRoom('room-unknown', { codexHome })).toBeNull();
+
+    // watchOnce should persist the discovery instead of notifying "no_thread_target"
+    const { configPath, config } = mkConfig(dir);
+    let wakeCalls = 0;
+    const res = await watchOnce({
+      configPath,
+      config,
+      client: stubClient(mkSummary([mkRoom({ room_id: 'room-disc', latest_seq: 9 })])),
+      now: () => 1_700_000_000_000,
+      wakeFn: async (target) => {
+        wakeCalls += 1;
+        expect(target.thread_id).toBe(threadId);
+        return { ok: true, mode: 'exec' };
+      },
+      notifyFn: async () => true
+    });
+    expect(wakeCalls).toBe(1);
+    expect(res.wakes[0]).toMatchObject({ reason: 'woke', ok: true });
+    expect(getThreadTarget(configPath, 'room-disc')?.thread_id).toBe(threadId);
   });
 
   it('refuses to wake (fail-closed notification) when hub lacks /api/auto-turn-tokens', async () => {

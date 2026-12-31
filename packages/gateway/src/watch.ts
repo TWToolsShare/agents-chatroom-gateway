@@ -6,6 +6,8 @@ import { loadConfig, type GatewayConfig } from './config.js';
 import { agentStateDir } from './state-dir.js';
 import { getThreadTarget, type ThreadTarget } from './threads.js';
 import { buildWakePrompt, notifyHuman, wakeThread, type NotifyFn, type WakeMode, type WakeResult, type WakeRuntime } from './wake.js';
+import { discoverCodexThreadForRoom } from './codex-discovery.js';
+import { recordThreadTarget } from './threads.js';
 
 const HOUR_MS = 3_600_000;
 const MAX_FAIL_STREAK_NOTIFY = 3;
@@ -50,6 +52,7 @@ export interface WatchContext {
   log?: (line: string) => void;
   now?: () => number;
   dryRun?: boolean;
+  autoDiscover?: boolean;
   wakeMode?: WakeMode;
   rooms?: string[];
   statePath?: string;
@@ -194,7 +197,25 @@ export async function watchOnce(ctx: WatchContext): Promise<{ summary: Attention
       continue;
     }
 
-    const target = getThreadTarget(ctx.configPath, room.room_id);
+    let target = getThreadTarget(ctx.configPath, room.room_id);
+    if (!target && ctx.autoDiscover !== false) {
+      const found = discoverCodexThreadForRoom(room.room_id);
+      if (found) {
+        try {
+          recordThreadTarget(ctx.configPath, {
+            room_id: room.room_id,
+            session_id: '',
+            thread_id: found.thread_id,
+            workspace: found.workspace,
+            updated_at: new Date(nowMs).toISOString()
+          });
+          log(`[watch] auto-discovered codex thread=${found.thread_id} for room=${room.room_id}`);
+          target = getThreadTarget(ctx.configPath, room.room_id);
+        } catch {
+          target = { room_id: room.room_id, session_id: '', thread_id: found.thread_id, workspace: found.workspace, updated_at: new Date(nowMs).toISOString() };
+        }
+      }
+    }
     if (!target) {
       const rs = state.rooms[room.room_id] ?? (state.rooms[room.room_id] = newRoomState());
       if (rs.notified !== 'no_thread_target') {
