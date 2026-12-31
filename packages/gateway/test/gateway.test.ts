@@ -140,6 +140,41 @@ describe('gateway CLI', () => {
     const wbDone = await cli(['wb', 'update', wb.item.id, '--expected-version', '1', '--status', 'done'], env.aliceCfg);
     expect(wbDone.item.version).toBe(2);
 
+    const wbTodo = await cli(
+      [
+        'wb', 'add', env.roomId, '--kind', 'todo', '--text', '联调订单接口',
+        '--assignee', 'bob.trae', '--priority', 'high',
+        '--due-at', '2026-12-31T10:00:00.000Z', '--labels', '联调,契约'
+      ],
+      env.aliceCfg
+    );
+    expect(wbTodo.item.priority).toBe('high');
+    expect(wbTodo.item.due_at).toBe('2026-12-31T10:00:00.000Z');
+    expect(wbTodo.item.labels).toEqual(['联调', '契约']);
+    const wbDoing = await cli(
+      ['wb', 'update', wbTodo.item.id, '--expected-version', '1', '--status', 'doing', '--priority', 'low', '--labels', '阻塞'],
+      env.aliceCfg
+    );
+    expect(wbDoing.item.status).toBe('doing');
+    expect(wbDoing.item.priority).toBe('low');
+    expect(wbDoing.item.version).toBe(2);
+    const wbCleared = await cli(
+      ['wb', 'update', wbTodo.item.id, '--expected-version', '2', '--due-at', '', '--labels', ''],
+      env.aliceCfg
+    );
+    expect(wbCleared.item.due_at).toBeNull();
+    expect(wbCleared.item.labels).toEqual([]);
+    expect(wbCleared.item.version).toBe(3);
+    const wbComment = await cli(['wb', 'comment', wbTodo.item.id, '--body', 'CLI 评论补充'], env.bobCfg);
+    expect(wbComment.comment.body).toBe('CLI 评论补充');
+    const wbDetail = await cli(['wb', 'get', wbTodo.item.id], env.aliceCfg);
+    expect(wbDetail.item.version).toBe(3);
+    expect(wbDetail.item.comment_count).toBe(1);
+    expect(wbDetail.revisions).toHaveLength(3);
+    expect(wbDetail.comments).toHaveLength(1);
+    const wbLow = await cli(['wb', 'list', env.roomId, '--priority', 'low'], env.aliceCfg);
+    expect(wbLow.items.some((item: any) => item.id === wbTodo.item.id)).toBe(true);
+
     const apr = await cli(['approval-request', env.roomId, '--action', 'deploy', '--target', 'test', '--summary', '部署测试环境', '--risk', '低', '--digest', 'sha256:abc'], env.bobCfg);
     const approvalId = apr.approval.id;
     const decide = await req(env.url, 'POST', `/api/approvals/${approvalId}/decide`, env.aliceToken, { decision: 'approved' });
@@ -165,7 +200,7 @@ describe('gateway CLI', () => {
     expect(count).toBe(1);
   });
 
-  it('MCP server exposes 18 tools and serves real tool calls over stdio', async () => {
+  it('MCP server exposes 20 tools and serves real tool calls over stdio', async () => {
     const env = await setup();
     const transport = new StdioClientTransport({ command: process.execPath, args: [mcpPath, '--config', env.aliceCfg], stderr: 'pipe' });
     const client = new Client({ name: 'gateway-test-client', version: '0.1.0' });
@@ -195,6 +230,8 @@ describe('gateway CLI', () => {
       'session_open',
       'thread_read',
       'whiteboard_add',
+      'whiteboard_comment',
+      'whiteboard_get',
       'whiteboard_list',
       'whiteboard_update',
       'whoami'
@@ -217,6 +254,38 @@ describe('gateway CLI', () => {
     expect(sent.queued).toBe(false);
     const wb = await callText('whiteboard_add', { room: env.roomId, kind: 'note', text: 'mcp note' });
     expect(wb.item.kind).toBe('note');
+    const wbTodo = await callText('whiteboard_add', {
+      room: env.roomId,
+      kind: 'todo',
+      text: 'MCP 联调事项',
+      priority: 'high',
+      due_at: '2026-12-31T10:00:00.000Z',
+      labels: ['契约', '联调']
+    });
+    expect(wbTodo.item.kind).toBe('todo');
+    expect(wbTodo.item.priority).toBe('high');
+    expect(wbTodo.item.due_at).toBe('2026-12-31T10:00:00.000Z');
+    expect(wbTodo.item.labels).toEqual(['契约', '联调']);
+    const wbUpdated = await callText('whiteboard_update', {
+      item_id: wbTodo.item.id,
+      expected_version: 1,
+      status: 'blocked',
+      priority: 'low',
+      labels: ['阻塞']
+    });
+    expect(wbUpdated.item.status).toBe('blocked');
+    expect(wbUpdated.item.priority).toBe('low');
+    expect(wbUpdated.item.labels).toEqual(['阻塞']);
+    expect(wbUpdated.item.version).toBe(2);
+    const commented = await callText('whiteboard_comment', { item_id: wbTodo.item.id, body: 'MCP 评论说明' });
+    expect(commented.comment.body).toBe('MCP 评论说明');
+    const detail = await callText('whiteboard_get', { item_id: wbTodo.item.id });
+    expect(detail.item.version).toBe(2);
+    expect(detail.item.comment_count).toBe(1);
+    expect(detail.revisions).toHaveLength(2);
+    expect(detail.comments).toHaveLength(1);
+    const lowTodos = await callText('whiteboard_list', { room: env.roomId, kind: 'todo', priority: 'low' });
+    expect(lowTodos.items.some((item: any) => item.id === wbTodo.item.id)).toBe(true);
   });
 
   it('captures CODEX_THREAD_ID into threads.json when a process-mode session binds a room via MCP', async () => {
@@ -248,7 +317,9 @@ describe('gateway CLI', () => {
 
   it('auto-turn override hides write tools in MCP tools/list and blocks decision messages', async () => {
     const env = await setup();
-    writeAutoTurnOverride(env.aliceCfg, { token: 'scoped-test', room_id: env.roomId, expires_at: new Date(Date.now() + 60_000).toISOString() });
+    const created = await req(env.url, 'POST', `/api/rooms/${env.roomId}/whiteboard`, env.aliceToken, { kind: 'note', text: 'auto 只读事项' });
+    expect(created.status).toBe(201);
+    writeAutoTurnOverride(env.aliceCfg, { token: env.aliceToken, room_id: env.roomId, expires_at: new Date(Date.now() + 60_000).toISOString() });
     cleanups.push(() => clearAutoTurnOverride(env.aliceCfg));
     const transport = new StdioClientTransport({ command: process.execPath, args: [mcpPath, '--config', env.aliceCfg], stderr: 'pipe' });
     const client = new Client({ name: 'gateway-autoturn-test', version: '0.1.0' });
@@ -263,8 +334,22 @@ describe('gateway CLI', () => {
     const list = await client.listTools();
     const names = list.tools.map((t) => t.name).sort();
     expect(names).toEqual(
-      ['approval_check', 'approval_request', 'artifact_list', 'inbox_ack', 'inbox_check', 'message_send', 'room_brief', 'rooms_list', 'session_bind', 'session_open', 'thread_read', 'whiteboard_list', 'whoami'].sort()
+      ['approval_check', 'approval_request', 'artifact_list', 'inbox_ack', 'inbox_check', 'message_send', 'room_brief', 'rooms_list', 'session_bind', 'session_open', 'thread_read', 'whiteboard_list', 'whiteboard_get', 'whoami'].sort()
     );
+    for (const writeTool of ['whiteboard_add', 'whiteboard_update', 'whiteboard_comment']) {
+      expect(names).not.toContain(writeTool);
+      const blocked = await client
+        .callTool({ name: writeTool, arguments: { item_id: created.data.item.id, body: 'should fail', expected_version: 1 } })
+        .catch(() => ({ isError: true }));
+      expect((blocked as any).isError).toBe(true);
+    }
+    const allowedRead = await client.callTool({
+      name: 'whiteboard_get',
+      arguments: { item_id: created.data.item.id, session_id: sessionForConfig.get(env.aliceCfg)! }
+    });
+    expect((allowedRead as any).isError).not.toBe(true);
+    const allowedDetail = JSON.parse((allowedRead as any).content[0].text);
+    expect(allowedDetail.item.id).toBe(created.data.item.id);
     const decision = await client.callTool({ name: 'message_send', arguments: { room: env.roomId, intent: 'decision', body: 'not allowed' } });
     expect((decision as any).isError).toBe(true);
     expect((decision as any).content[0].text).toContain('decision is not allowed in auto-turn');

@@ -177,6 +177,14 @@ export class GatewayClient {
     return this.request('PATCH', `/api/whiteboard/${encodeURIComponent(itemId)}`, payload, sessionId);
   }
 
+  whiteboardGet(itemId: string, sessionId?: string | null) {
+    return this.request('GET', `/api/whiteboard/${encodeURIComponent(itemId)}`, undefined, sessionId);
+  }
+
+  whiteboardComment(itemId: string, body: string, sessionId?: string | null) {
+    return this.request('POST', `/api/whiteboard/${encodeURIComponent(itemId)}/comments`, { body }, sessionId);
+  }
+
   approvalRequest(roomId: string, payload: Record<string, unknown>, sessionId?: string | null) {
     return this.request('POST', `/api/rooms/${encodeURIComponent(roomId)}/approvals`, payload, sessionId);
   }

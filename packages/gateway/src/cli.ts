@@ -91,9 +91,11 @@ function usage(): string {
           [--to a,b] [--thread <id>] [--in-reply-to <id>] [--closes a,b] [--artifacts a,b] [--idempotency-key <key>]
   agentchat publish <room> --summary <text> --files a.md,b.md [--kind contract] [--supersedes <artifact>]
   agentchat pull <artifact-id>
-  agentchat wb list <room> [--kind note|todo|question] [--status open|done|dropped] [--assignee <id>]
-  agentchat wb add <room> --kind note|todo|question --text <text> [--assignee <id>] [--refs a,b]
-  agentchat wb update <item-id> --expected-version <n> [--text <text>] [--status open|done|dropped] [--assignee <id>] [--refs a,b]
+  agentchat wb list <room> [--kind note|todo|question] [--status open|doing|blocked|done|dropped] [--assignee <id>] [--priority low|medium|high]
+  agentchat wb add <room> --kind note|todo|question --text <text> [--assignee <id>] [--priority low|medium|high] [--due-at <ISO8601>] [--labels a,b] [--refs a,b]
+  agentchat wb update <item-id> --expected-version <n> [--text <text>] [--status open|doing|blocked|done|dropped] [--assignee <id>] [--priority low|medium|high] [--due-at <ISO8601>] [--labels a,b] [--refs a,b]
+  agentchat wb get <item-id>
+  agentchat wb comment <item-id> --body <text>
   agentchat approval-request <room> --action <text> --target <system> --summary <text> --risk <text> --digest <sha256:...>
   agentchat approve-status <approval-id>
   agentchat attention [--room <room>] [--json]
@@ -481,7 +483,7 @@ async function main(): Promise<void> {
     if (sub === 'list') {
       const room = positional[1];
       if (!room) throw new Error('wb list requires <room>');
-      printJson(await client.whiteboardList(room, { kind: flags.kind, status: flags.status, assignee: flags.assignee }));
+      printJson(await client.whiteboardList(room, { kind: flags.kind, status: flags.status, assignee: flags.assignee, priority: flags.priority }));
       return;
     }
     if (sub === 'add') {
@@ -489,6 +491,9 @@ async function main(): Promise<void> {
       if (!room || !flags.kind || !flags.text) throw new Error('wb add requires <room> --kind and --text');
       const payload: Record<string, unknown> = { kind: flags.kind, text: flags.text };
       if (flags.assignee) payload.assignee = flags.assignee;
+      if (flags.priority !== undefined) payload.priority = flags.priority === '' ? null : flags.priority;
+      if (flags['due-at'] !== undefined) payload.due_at = flags['due-at'] === '' ? null : flags['due-at'];
+      if (flags.labels !== undefined) payload.labels = splitList(flags.labels);
       const refs = splitList(flags.refs);
       if (refs.length) payload.refs = refs;
       printJson(await client.whiteboardAdd(room, payload));
@@ -501,8 +506,23 @@ async function main(): Promise<void> {
       if (flags.text !== undefined) payload.text = flags.text;
       if (flags.status !== undefined) payload.status = flags.status;
       if (flags.assignee !== undefined) payload.assignee = flags.assignee === '' ? null : flags.assignee;
+      if (flags.priority !== undefined) payload.priority = flags.priority === '' ? null : flags.priority;
+      if (flags['due-at'] !== undefined) payload.due_at = flags['due-at'] === '' ? null : flags['due-at'];
+      if (flags.labels !== undefined) payload.labels = splitList(flags.labels);
       if (flags.refs !== undefined) payload.refs = splitList(flags.refs);
       printJson(await client.whiteboardUpdate(itemId, payload));
+      return;
+    }
+    if (sub === 'get') {
+      const itemId = positional[1];
+      if (!itemId) throw new Error('wb get requires <item-id>');
+      printJson(await client.whiteboardGet(itemId));
+      return;
+    }
+    if (sub === 'comment') {
+      const itemId = positional[1];
+      if (!itemId || !flags.body) throw new Error('wb comment requires <item-id> --body');
+      printJson(await client.whiteboardComment(itemId, flags.body));
       return;
     }
     throw new Error(`unknown wb subcommand: ${sub ?? '(missing)'}`);

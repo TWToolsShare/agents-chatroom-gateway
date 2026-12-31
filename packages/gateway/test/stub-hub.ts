@@ -24,6 +24,8 @@ export async function createStubHub(): Promise<StubHub> {
   const artifacts = new Map<string, { artifact: any; files: Array<{ meta: any; content_base64: string }> }>();
   const artifactsByRoom = new Map<string, string[]>();
   const whiteboard = new Map<string, any>();
+  const whiteboardRevisions = new Map<string, any[]>();
+  const whiteboardComments = new Map<string, any[]>();
   const approvals = new Map<string, any>();
 
   let seq = 0;
@@ -309,24 +311,57 @@ export async function createStubHub(): Promise<StubHub> {
         return;
       }
       if (method === 'GET' && seg[3] === 'whiteboard' && seg.length === 4) {
-        json(res, 200, { items: [...whiteboard.values()].filter((item) => item.room_id === roomId) });
+        const kind = url.searchParams.get('kind');
+        const status = url.searchParams.get('status');
+        const assignee = url.searchParams.get('assignee');
+        const priority = url.searchParams.get('priority');
+        const items = [...whiteboard.values()].filter(
+          (item) =>
+            item.room_id === roomId &&
+            (!kind || item.kind === kind) &&
+            (!status || item.status === status) &&
+            (!assignee || item.assignee_id === assignee) &&
+            (!priority || item.priority === priority)
+        );
+        json(res, 200, { items });
         return;
       }
       if (method === 'POST' && seg[3] === 'whiteboard' && seg.length === 4) {
+        const kind = String(body.kind ?? 'note');
         const item = {
           id: nextId('wb'),
           room_id: roomId,
-          kind: String(body.kind ?? 'note'),
+          kind,
           text: String(body.text ?? ''),
           status: 'open',
           version: 1,
           author_id: principal.id,
-          assignee: body.assignee ?? null,
+          assignee_id: body.assignee ?? null,
+          priority: body.priority ?? (kind === 'todo' ? 'medium' : null),
+          due_at: body.due_at ?? null,
+          labels: Array.isArray(body.labels) ? body.labels : [],
+          comment_count: 0,
           refs: Array.isArray(body.refs) ? body.refs : [],
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString()
         };
         whiteboard.set(item.id, item);
+        whiteboardRevisions.set(item.id, [
+          {
+            item_id: item.id,
+            version: 1,
+            text: item.text,
+            status: item.status,
+            assignee_id: item.assignee_id,
+            priority: item.priority,
+            due_at: item.due_at,
+            labels: [...item.labels],
+            refs: [...item.refs],
+            edited_by: principal.id,
+            edited_at: item.created_at
+          }
+        ]);
+        whiteboardComments.set(item.id, []);
         json(res, 201, { item });
         return;
       }
@@ -361,11 +396,67 @@ export async function createStubHub(): Promise<StubHub> {
       }
       if (body.text !== undefined) item.text = String(body.text);
       if (body.status !== undefined) item.status = String(body.status);
-      if (body.assignee !== undefined) item.assignee = body.assignee;
+      if (body.assignee !== undefined) item.assignee_id = body.assignee;
+      if (body.priority !== undefined) item.priority = body.priority;
+      if (body.due_at !== undefined) item.due_at = body.due_at;
+      if (body.labels !== undefined) item.labels = Array.isArray(body.labels) ? body.labels : [];
       if (body.refs !== undefined) item.refs = body.refs;
       item.version += 1;
       item.updated_at = new Date().toISOString();
+      const revisions = whiteboardRevisions.get(item.id) ?? [];
+      revisions.push({
+        item_id: item.id,
+        version: item.version,
+        text: item.text,
+        status: item.status,
+        assignee_id: item.assignee_id,
+        priority: item.priority,
+        due_at: item.due_at,
+        labels: [...(item.labels ?? [])],
+        refs: [...(item.refs ?? [])],
+        edited_by: principal.id,
+        edited_at: item.updated_at
+      });
+      whiteboardRevisions.set(item.id, revisions);
       json(res, 200, { item });
+      return;
+    }
+    if (method === 'GET' && seg[1] === 'whiteboard' && seg.length === 3) {
+      const item = whiteboard.get(seg[2]!);
+      if (!item) {
+        fail(res, 404, 'NOT_FOUND', 'whiteboard item not found');
+        return;
+      }
+      json(res, 200, {
+        item,
+        revisions: whiteboardRevisions.get(item.id) ?? [],
+        comments: whiteboardComments.get(item.id) ?? []
+      });
+      return;
+    }
+    if (method === 'POST' && seg[1] === 'whiteboard' && seg[3] === 'comments' && seg.length === 4) {
+      const item = whiteboard.get(seg[2]!);
+      if (!item) {
+        fail(res, 404, 'NOT_FOUND', 'whiteboard item not found');
+        return;
+      }
+      const text = String(body.body ?? '').trim();
+      if (!text) {
+        fail(res, 400, 'VALIDATION_ERROR', 'comment body is required');
+        return;
+      }
+      const comment = {
+        id: nextId('wbc'),
+        item_id: item.id,
+        author_id: principal.id,
+        body: text,
+        created_at: new Date().toISOString()
+      };
+      const comments = whiteboardComments.get(item.id) ?? [];
+      comments.push(comment);
+      whiteboardComments.set(item.id, comments);
+      item.comment_count = comments.length;
+      json(res, 201, { comment });
       return;
     }
     if (method === 'GET' && seg[1] === 'artifacts' && seg[3] === 'bundle' && seg.length === 4) {

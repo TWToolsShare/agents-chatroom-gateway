@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const PROTOCOL_VERSION = '0.3.0';
+export const PROTOCOL_VERSION = '0.4.0';
 
 export const INTENTS = [
   'fyi',
@@ -22,9 +22,13 @@ export const WHITEBOARD_KINDS = ['note', 'todo', 'question'] as const;
 export type WhiteboardKind = (typeof WHITEBOARD_KINDS)[number];
 export const WhiteboardKindSchema = z.enum(WHITEBOARD_KINDS);
 
-export const WHITEBOARD_STATUSES = ['open', 'done', 'dropped'] as const;
+export const WHITEBOARD_STATUSES = ['open', 'doing', 'blocked', 'done', 'dropped'] as const;
 export type WhiteboardStatus = (typeof WHITEBOARD_STATUSES)[number];
 export const WhiteboardStatusSchema = z.enum(WHITEBOARD_STATUSES);
+
+export const WHITEBOARD_PRIORITIES = ['low', 'medium', 'high'] as const;
+export type WhiteboardPriority = (typeof WHITEBOARD_PRIORITIES)[number];
+export const WhiteboardPrioritySchema = z.enum(WHITEBOARD_PRIORITIES);
 
 export const ROOM_STATUSES = ['open', 'closed', 'archived'] as const;
 export type RoomStatus = (typeof ROOM_STATUSES)[number];
@@ -73,6 +77,10 @@ export const LIMITS = {
   whiteboardTextBytes: 4 * 1024,
   whiteboardMaxActivePerRoom: 200,
   whiteboardAssigneesMax: 100,
+  whiteboardLabelsMax: 8,
+  whiteboardLabelCharsMax: 24,
+  whiteboardCommentBytes: 2 * 1024,
+  whiteboardCommentsMaxPerItem: 500,
   maxConsecutiveAgentMessages: 8,
   maxFileBytes: 50 * 1024 * 1024,
   maxFilesPerArtifact: 50,
@@ -272,10 +280,38 @@ export interface WhiteboardItem {
   author_id: string;
   assignee_id: string | null;
   status: WhiteboardStatus;
+  priority: WhiteboardPriority | null;
+  due_at: string | null;
+  labels: string[];
+  comment_count: number;
   version: number;
   refs: string[];
   created_at: string;
   updated_at: string;
+  session_id?: string | null;
+}
+
+export interface WhiteboardRevision {
+  item_id: string;
+  version: number;
+  text: string;
+  status: WhiteboardStatus;
+  assignee_id: string | null;
+  priority: WhiteboardPriority | null;
+  due_at: string | null;
+  labels: string[];
+  refs: string[];
+  edited_by: string;
+  edited_at: string;
+  session_id?: string | null;
+}
+
+export interface WhiteboardComment {
+  id: string;
+  item_id: string;
+  author_id: string;
+  body: string;
+  created_at: string;
   session_id?: string | null;
 }
 
@@ -405,10 +441,19 @@ export const WhiteboardAddInputSchema = z.object({
   kind: WhiteboardKindSchema,
   text: z.string().trim().min(1),
   assignee: z.string().trim().min(1).max(120).nullable().optional(),
-  refs: z.array(z.string().min(1).max(120)).max(50).optional()
+  refs: z.array(z.string().min(1).max(120)).max(50).optional(),
+  priority: WhiteboardPrioritySchema.nullable().optional(),
+  due_at: z.string().datetime({ offset: true }).nullable().optional(),
+  labels: z.array(z.string().trim().min(1).max(LIMITS.whiteboardLabelCharsMax)).max(LIMITS.whiteboardLabelsMax).optional()
 }).superRefine((value, ctx) => {
   if (Buffer.byteLength(value.text, 'utf8') > LIMITS.whiteboardTextBytes) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: `text exceeds ${LIMITS.whiteboardTextBytes} bytes`, path: ['text'] });
+  }
+  if (value.kind !== 'todo' && value.priority != null) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'priority is only allowed for todo items', path: ['priority'] });
+  }
+  if (value.kind !== 'todo' && value.due_at != null) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'due_at is only allowed for todo items', path: ['due_at'] });
   }
 });
 
@@ -417,13 +462,32 @@ export const WhiteboardUpdateInputSchema = z.object({
   status: WhiteboardStatusSchema.optional(),
   assignee: z.string().trim().min(1).max(120).nullable().optional(),
   refs: z.array(z.string().min(1).max(120)).max(50).optional(),
+  priority: WhiteboardPrioritySchema.nullable().optional(),
+  due_at: z.string().datetime({ offset: true }).nullable().optional(),
+  labels: z.array(z.string().trim().min(1).max(LIMITS.whiteboardLabelCharsMax)).max(LIMITS.whiteboardLabelsMax).optional(),
   expected_version: z.number().int().min(1)
 }).superRefine((value, ctx) => {
   if (value.text !== undefined && Buffer.byteLength(value.text, 'utf8') > LIMITS.whiteboardTextBytes) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: `text exceeds ${LIMITS.whiteboardTextBytes} bytes`, path: ['text'] });
   }
-  if (value.text === undefined && value.status === undefined && value.assignee === undefined && value.refs === undefined) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'at least one of text/status/assignee/refs is required', path: [] });
+  if (
+    value.text === undefined &&
+    value.status === undefined &&
+    value.assignee === undefined &&
+    value.refs === undefined &&
+    value.priority === undefined &&
+    value.due_at === undefined &&
+    value.labels === undefined
+  ) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'at least one of text/status/assignee/refs/priority/due_at/labels is required', path: [] });
+  }
+});
+
+export const WhiteboardCommentInputSchema = z.object({
+  body: z.string().trim().min(1)
+}).superRefine((value, ctx) => {
+  if (Buffer.byteLength(value.body, 'utf8') > LIMITS.whiteboardCommentBytes) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: `body exceeds ${LIMITS.whiteboardCommentBytes} bytes`, path: ['body'] });
   }
 });
 

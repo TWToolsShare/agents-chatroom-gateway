@@ -2,7 +2,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { ARTIFACT_KINDS, INTENTS, PROTOCOL_VERSION, WHITEBOARD_KINDS, WHITEBOARD_STATUSES } from '@agents-chatroom/protocol';
+import { ARTIFACT_KINDS, INTENTS, PROTOCOL_VERSION, WHITEBOARD_KINDS, WHITEBOARD_PRIORITIES, WHITEBOARD_STATUSES } from '@agents-chatroom/protocol';
 import { GatewayApiError, GatewayClient } from './client.js';
 import { defaultCacheDir, loadConfig, resolveConfigPath, type GatewayConfig } from './config.js';
 import { buildArtifactPayload, flushOutbox, sendMessageWithOutbox, startOutboxAutoFlush } from './gateway.js';
@@ -306,9 +306,16 @@ server.registerTool(
   {
     title: '查看白板',
     description: '列出白板结构化条目（草稿；不算结论）',
-    inputSchema: { room: z.string(), kind: z.enum(WHITEBOARD_KINDS).optional(), status: z.enum(WHITEBOARD_STATUSES).optional(), assignee: z.string().optional(), session_id: sessionField }
+    inputSchema: {
+      room: z.string(),
+      kind: z.enum(WHITEBOARD_KINDS).optional(),
+      status: z.enum(WHITEBOARD_STATUSES).optional(),
+      assignee: z.string().optional(),
+      priority: z.enum(WHITEBOARD_PRIORITIES).optional(),
+      session_id: sessionField
+    }
   },
-  async ({ room, kind, status, assignee, session_id }) => guard(async () => client.whiteboardList(room, { kind, status, assignee }, await resolveSession(session_id, room)))
+  async ({ room, kind, status, assignee, priority, session_id }) => guard(async () => client.whiteboardList(room, { kind, status, assignee, priority }, await resolveSession(session_id, room)))
 );
 
 server.registerTool(
@@ -316,7 +323,17 @@ server.registerTool(
   {
     title: '新增白板条目',
     description: '在白板贴一条 note/todo/question（≤4KB）；白板是草稿，不算结论、不算授权',
-    inputSchema: { room: z.string(), kind: z.enum(WHITEBOARD_KINDS), text: z.string(), assignee: z.string().optional(), refs: z.array(z.string()).optional(), session_id: sessionField }
+    inputSchema: {
+      room: z.string(),
+      kind: z.enum(WHITEBOARD_KINDS),
+      text: z.string(),
+      assignee: z.string().optional(),
+      refs: z.array(z.string()).optional(),
+      priority: z.enum(WHITEBOARD_PRIORITIES).nullable().optional().describe('仅待办可用：low/medium/high'),
+      due_at: z.string().datetime({ offset: true }).nullable().optional().describe('仅待办可用：UTC ISO8601 截止时间'),
+      labels: z.array(z.string()).optional().describe('仅待办使用：最多 8 个标签'),
+      session_id: sessionField
+    }
   },
   async ({ room, session_id, ...payload }) => guard(async () => client.whiteboardAdd(room, payload as Record<string, unknown>, await resolveSession(session_id, room)))
 );
@@ -325,7 +342,7 @@ server.registerTool(
   'whiteboard_update',
   {
     title: '更新白板条目',
-    description: '按权限修改白板条目；必须带 expected_version 防覆盖；版本过期会返回 VERSION_CONFLICT 与最新条目',
+    description: '房间成员可协作修改白板条目；必须带 expected_version 防覆盖；版本过期会返回 VERSION_CONFLICT 与最新条目；待办可用 doing/blocked 状态',
     inputSchema: {
       item_id: z.string(),
       expected_version: z.number().int().min(1),
@@ -333,10 +350,33 @@ server.registerTool(
       status: z.enum(WHITEBOARD_STATUSES).optional(),
       assignee: z.string().nullable().optional(),
       refs: z.array(z.string()).optional(),
+      priority: z.enum(WHITEBOARD_PRIORITIES).nullable().optional(),
+      due_at: z.string().datetime({ offset: true }).nullable().optional(),
+      labels: z.array(z.string()).optional(),
       session_id: sessionField
     }
   },
   async ({ item_id, session_id, ...payload }) => guard(async () => client.whiteboardUpdate(item_id, payload as Record<string, unknown>, await resolveSession(session_id, undefined, false)))
+);
+
+server.registerTool(
+  'whiteboard_get',
+  {
+    title: '查看白板条目详情',
+    description: '读取白板条目、修订历史与评论（只读；白板是草稿，不算结论）',
+    inputSchema: { item_id: z.string(), session_id: sessionField }
+  },
+  async ({ item_id, session_id }) => guard(async () => client.whiteboardGet(item_id, await resolveSession(session_id, undefined, false)))
+);
+
+server.registerTool(
+  'whiteboard_comment',
+  {
+    title: '追加白板评论',
+    description: '给白板条目追加评论（≤2KB；不增加条目版本；白板是草稿，不算结论或授权）',
+    inputSchema: { item_id: z.string(), body: z.string(), session_id: sessionField }
+  },
+  async ({ item_id, body, session_id }) => guard(async () => client.whiteboardComment(item_id, body, await resolveSession(session_id, undefined, false)))
 );
 
 server.registerTool(

@@ -21,6 +21,7 @@ export const AUTO_TURN_ALLOWED_TOOLS = new Set([
   'message_send',
   'artifact_list',
   'whiteboard_list',
+  'whiteboard_get',
   'approval_request',
   'approval_check'
 ]);

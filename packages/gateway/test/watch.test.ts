@@ -785,13 +785,13 @@ describe('auto-turn override + multi-agent state isolation', () => {
   });
 
   it('auto-turn tool allowlist excludes write tools and decision payloads', () => {
-    for (const tool of ['artifact_publish', 'artifact_pull', 'whiteboard_add', 'whiteboard_update', 'session_end']) {
+    for (const tool of ['artifact_publish', 'artifact_pull', 'whiteboard_add', 'whiteboard_update', 'whiteboard_comment', 'session_end']) {
       expect(isAutoTurnToolAllowed(tool)).toBe(false);
     }
-    for (const tool of ['whoami', 'session_open', 'session_bind', 'rooms_list', 'room_brief', 'inbox_check', 'inbox_ack', 'thread_read', 'message_send', 'artifact_list', 'whiteboard_list', 'approval_request', 'approval_check']) {
+    for (const tool of ['whoami', 'session_open', 'session_bind', 'rooms_list', 'room_brief', 'inbox_check', 'inbox_ack', 'thread_read', 'message_send', 'artifact_list', 'whiteboard_list', 'whiteboard_get', 'approval_request', 'approval_check']) {
       expect(isAutoTurnToolAllowed(tool)).toBe(true);
     }
-    expect(AUTO_TURN_ALLOWED_TOOLS.size).toBe(13);
+    expect(AUTO_TURN_ALLOWED_TOOLS.size).toBe(14);
   });
 
   it('fails closed when AGENTCHAT_AUTO_TURN=1 but no scoped override exists', async () => {
